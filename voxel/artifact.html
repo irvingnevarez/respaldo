@@ -5331,6 +5331,10 @@ uniform int uDynN;
 uniform vec4 uCap[8];          // characters: feet xyz, height
 uniform vec4 uCapL[8];         // the light each one blocks: xyz, strength (negative: the moon)
 uniform int uCapN;
+uniform vec4 uSpotP[10];       // headlights and searchlights: xyz, reach
+uniform vec4 uSpotD[10];       // xyz: direction, w: cosine of the outer edge
+uniform vec4 uSpotC[10];       // rgb
+uniform int uSpotN;
 uniform int uDbg;              // a diagnostic view instead of the picture (tools only)
 #ifdef Q_SHADOW
 uniform highp sampler2DShadow uShC;   // both cascades side by side, compared in hardware
@@ -6060,6 +6064,22 @@ void main() {
     spec += uDynC[i].rgb * f * specLobe(N, V, Ld, clamp(aL + 0.3 / max(d, 1.0), 0.0, 1.0), F0v, nv) * uSpec;
   }
 
+  // headlights and searchlights: a cone, with its highlight stretching along a wet road
+  for (int i = 0; i < 10; i++) {
+    if (i >= uSpotN) break;
+    vec3 Lv = uSpotP[i].xyz - wp;
+    float d = length(Lv), R = uSpotP[i].w;
+    if (d >= R) continue;
+    vec3 Ld = Lv / max(d, 1e-3);
+    float c = dot(-Ld, uSpotD[i].xyz), edge = uSpotD[i].w;
+    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.82 + smoothstep(edge - 0.35, 0.98, c) * 0.18;
+    if (cone <= 0.001) continue;
+    float f = 1.0 - d / R;
+    vec3 C = uSpotC[i].rgb * (f * f * cone);
+    light += C * max(dot(N, Ld), 0.0);
+    spec += C * specLobe(N, V, Ld, clamp(aL + 0.22 / max(d, 1.0), 0.0, 1.0), F0v, nv) * (uSpec * 1.4);
+  }
+
   // ── reflections of the world ──
   vec3 R = reflect(-V, N);
   R = normalize(R + N0 * max(0.0, -dot(R, N0)) * 1.1);
@@ -6106,7 +6126,8 @@ void main() {
 // hood that throws the light downward, the way mist scatters forward, the fog
 // thinning with height). The scene depth cuts the ray short, so a lamp behind a
 // wall glows only where the wall lets it.
-var SH_VOL_VS = SH_HEAD + `
+function SH_volVS(defs) {
+  return SH_HEAD + defs + `
 layout(location = 0) in vec2 aCorner;       // -1..1
 layout(location = 1) in vec4 aPosR;         // light xyz, reach of its glow
 layout(location = 2) in vec4 aColK;         // rgb * intensity, kind (0 hooded lamp, 1 all round)
@@ -6116,8 +6137,15 @@ uniform vec3 uRight;
 uniform vec3 uUp;
 out vec4 vPosR;
 out vec4 vColK;
+#ifdef Q_SPOT
+uniform vec4 uDirs[16];       // cone axis and the cosine of its edge
+flat out vec4 vDir;
+#endif
 void main() {
   vPosR = aPosR; vColK = aColK;
+#ifdef Q_SPOT
+  vDir = uDirs[gl_InstanceID];
+#endif
   vec3 toL = aPosR.xyz - uCam;
   float dl = length(toL), R = aPosR.w;
   if (dl < R * 1.25) gl_Position = vec4(aCorner, 0.0, 1.0);         // the camera is inside the glow: it fills the screen
@@ -6126,11 +6154,15 @@ void main() {
     gl_Position = uVP * vec4(aPosR.xyz + (uRight * aCorner.x + uUp * aCorner.y) * k, 1.0);
   }
 }`;
+}
 
 function SH_volFS(defs) {
   return SH_HEAD + defs + `
 in vec4 vPosR;
 in vec4 vColK;
+#ifdef Q_SPOT
+flat in vec4 vDir;
+#endif
 ${SH_COMMON}
 uniform sampler2D uDepth;
 uniform mat4 uInvVP;
@@ -6167,7 +6199,11 @@ void main() {
     vec3 p = rd * s - L;                                // lamp -> sample
     float d = max(length(p), 1e-3);
     float fall = max(1.0 - d / R, 0.0);
+#ifdef Q_SPOT
+    float cone = smoothstep(vDir.w - 0.04, 1.0, dot(p / d, vDir.xyz)) * 2.2;
+#else
     float cone = vColK.a < 0.5 ? mix(0.16, 1.0, smoothstep(-0.30, 0.70, -p.y / d)) : 1.0;
+#endif
     float fwd = 0.60 + 1.1 * pow(max(dot(p, -rd) / d, 0.0), 3.0);
     acc += fall * fall * cone * fwd * fogDensityAt(uCam.y + rd.y * s);
   }
@@ -6413,6 +6449,7 @@ in vec2 vUV;
 uniform sampler2D uCur;
 uniform sampler2D uHist;
 uniform sampler2D uDepth;
+uniform sampler2D uG3;
 uniform mat4 uInvVPj;
 uniform mat4 uPrevVP;
 uniform vec2 uTexel;
@@ -6454,6 +6491,7 @@ void main() {
   }
   vec3 mu = m1 / 9.0, sg = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
   float wH = uBlend;
+  if (textureLod(uG3, vUV, 0.0).a > 0.5) wH *= 0.78;          // a thing that moved: trust its new place more
   if (pc.w <= 0.0 || puv.x < 0.0 || puv.x > 1.0 || puv.y < 0.0 || puv.y > 1.0) wH = 0.0;
   vec3 h = toY(history(clamp(puv, vec2(0.0), vec2(1.0))));
   // pull the history into the range its neighbourhood allows: what stops a ghost
@@ -7583,7 +7621,7 @@ void main() {
   if (bl == 1) col *= iTint.rgb / 255.0;
   else if (bl == 2) emit *= step(fract(uTime * 1.5 + ph), 0.5) + 0.04;
   else if (bl == 3) emit *= step(0.5, fract(uTime * 1.5 + ph)) + 0.04;
-  else if (bl == 7) emit *= mod(iTint.w, 2.0) > 0.5 ? 1.0 : 0.02;           // a parked car's lamps are off
+  else if (bl == 7) emit *= mod(iTint.w, 2.0) > 0.5 ? (iTint.w > 1.5 && aCol.r > aCol.g * 2.0 ? 2.6 : 1.0) : 0.02;   // a parked car's lamps are off; brake lamps flare
   else if (bl >= 4) {                       // a signal head: green, amber, red, half a cycle apart by direction
     float k = fract(uTime / 14.0 + (iExtra.y > 0.5 ? 0.5 : 0.0));
     float on = bl == 6 ? step(k, 0.42) : (bl == 5 ? step(0.42, k) * step(k, 0.50) : step(0.50, k));
@@ -7709,7 +7747,7 @@ class VxDetail {
     if (t.len + 1 > t.cap) this.grow(t, t.len + 1);
     const i = t.len++, o = i * DT_BYTES, f = t.f32, d = t.data;
     f[i * 7] = e.x; f[i * 7 + 1] = e.y; f[i * 7 + 2] = e.z; f[i * 7 + 3] = e.yaw;
-    d[o + 16] = e.tint[0]; d[o + 17] = e.tint[1]; d[o + 18] = e.tint[2]; d[o + 19] = 1;       // moves
+    d[o + 16] = e.tint[0]; d[o + 17] = e.tint[1]; d[o + 18] = e.tint[2]; d[o + 19] = e.braking ? 3 : 1;       // moves; bit 2: braking
     d[o + 20] = Math.min(255, e.lamp[0] * 127.5); d[o + 21] = Math.min(255, e.lamp[1] * 127.5); d[o + 22] = Math.min(255, e.lamp[2] * 127.5);
     d[o + 23] = Math.min(255, e.sky * 255);
     d[o + 24] = Math.min(255, e.moon * 255); d[o + 25] = e.ph || 0;
@@ -7837,6 +7875,19 @@ class VxRenderer {
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
     this.detail = new VxDetail(gl);
+    // headlights and searchlights, filled by the game, nearest first
+    this.spots = [];
+    this.spotP = new Float32Array(40); this.spotD = new Float32Array(40); this.spotC = new Float32Array(40);
+    this.coneData = new Float32Array(8 * 16); this.coneDirs = new Float32Array(4 * 16);
+    this.coneVbo = gl.createBuffer(); this.coneVao = gl.createVertexArray();
+    gl.bindVertexArray(this.coneVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.coneData.byteLength, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+    gl.bindVertexArray(null);
     this.variants = {};          // programs compiled per quality setting, on first use
     this.emptyVao = gl.createVertexArray();
 
@@ -8062,10 +8113,17 @@ class VxRenderer {
       }
       return this.variants[key];
     }
+    if (kind === 'spot') {
+      const n = Math.max(1, Q.vol | 0), jit = Q.taa ? 1 : 0;
+      key = 'spot:' + n + ':' + jit;
+      const d = '#define Q_SPOT 1\n';
+      make = () => GL_prog(gl, SH_volVS(d), SH_volFS(d + '#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
+      return this.variants[key] || (this.variants[key] = make());
+    }
     if (kind === 'vol') {
       const n = Math.max(1, Q.vol | 0), jit = Q.taa ? 1 : 0;
       key = 'vol:' + n + ':' + jit;
-      make = () => GL_prog(gl, SH_VOL_VS, SH_volFS('#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
+      make = () => GL_prog(gl, SH_volVS(''), SH_volFS('#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
     } else {
       const fxaa = Q.taa ? 0 : 1;
       key = 'final:' + fxaa;
@@ -8413,6 +8471,14 @@ class VxRenderer {
       this.capL[i * 4] = c.lx; this.capL[i * 4 + 1] = c.ly; this.capL[i * 4 + 2] = c.lz; this.capL[i * 4 + 3] = c.s;
     }
     gl.uniform4fv(p.u('uCap[0]'), this.capA); gl.uniform4fv(p.u('uCapL[0]'), this.capL); gl.uniform1i(p.u('uCapN'), nc);
+    const ns = Math.min(10, this.spots.length);
+    for (let i = 0; i < ns; i++) {
+      const s = this.spots[i];
+      this.spotP[i * 4] = s.x; this.spotP[i * 4 + 1] = s.y; this.spotP[i * 4 + 2] = s.z; this.spotP[i * 4 + 3] = s.range;
+      this.spotD[i * 4] = s.dx; this.spotD[i * 4 + 1] = s.dy; this.spotD[i * 4 + 2] = s.dz; this.spotD[i * 4 + 3] = s.edge === undefined ? 0.84 : s.edge;
+      this.spotC[i * 4] = s.r; this.spotC[i * 4 + 1] = s.g; this.spotC[i * 4 + 2] = s.b; this.spotC[i * 4 + 3] = 0;
+    }
+    gl.uniform4fv(p.u('uSpotP[0]'), this.spotP); gl.uniform4fv(p.u('uSpotD[0]'), this.spotD); gl.uniform4fv(p.u('uSpotC[0]'), this.spotC); gl.uniform1i(p.u('uSpotN'), ns);
     // a variant with shadows must find a depth texture on its shadow samplers, never a colour one
     const shOn = !!(p.hasShadow && this.sh);
     if (shOn) {
@@ -8445,6 +8511,39 @@ class VxRenderer {
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.glowData, 0, nVol * 8);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nVol);
       this.stats.vol = nVol;
+    }
+    // headlight cones in the wet air
+    if (this.spots.length && Q.vol > 0 && P.vol > 0) {
+      let nc2 = 0;
+      for (let i = 0; i < this.spots.length && nc2 < 16; i++) {
+        const s = this.spots[i];
+        const reach = s.glow === undefined ? 9 : s.glow;
+        if (reach <= 0) continue;
+        const q = nc2 * 8, c = this.coneData;
+        c[q] = s.x; c[q + 1] = s.y; c[q + 2] = s.z; c[q + 3] = reach;
+        c[q + 4] = s.r * 0.36; c[q + 5] = s.g * 0.36; c[q + 6] = s.b * 0.36; c[q + 7] = 1;
+        this.coneDirs[nc2 * 4] = s.dx; this.coneDirs[nc2 * 4 + 1] = s.dy; this.coneDirs[nc2 * 4 + 2] = s.dz; this.coneDirs[nc2 * 4 + 3] = (s.edge === undefined ? 0.84 : s.edge) + 0.06;
+        nc2++;
+      }
+      if (nc2) {
+        p = this.variant('spot');
+        gl.useProgram(p.id);
+        this.common(p, cam);
+        gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
+        gl.uniformMatrix4fv(p.u('uInvVP'), false, this.invj);
+        gl.uniform3f(p.u('uRight'), cam.rx, cam.ry, cam.rz);
+        gl.uniform3f(p.u('uUp'), cam.ux, cam.uy, cam.uz);
+        gl.uniform2f(p.u('uInvRes'), 1 / W, 1 / H);
+        gl.uniform2f(p.u('uNF'), cam.near, cam.far);
+        gl.uniform1f(p.u('uFrame'), this.frame % 64);
+        gl.uniform1f(p.u('uVolK'), P.vol * (0.75 + 0.5 * Math.min(1, P.rainAlpha)));
+        gl.uniform4fv(p.u('uDirs[0]'), this.coneDirs);
+        this.tex(p, 'uDepth', 0, G.depth);
+        gl.bindVertexArray(this.coneVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.coneData, 0, nc2 * 8);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nc2);
+      }
     }
     const beams = this.beams || (this.beam.on ? [{ p0: this.beam.p0, p1: this.beam.p1, tint: [1, 0.93, 0.62], w: 1.4, w1: 16 }] : []);
     if (beams.length) {
@@ -8488,7 +8587,7 @@ class VxRenderer {
       gl.viewport(0, 0, W, H);
       p = this.prog.taa;
       gl.useProgram(p.id);
-      this.tex(p, 'uCur', 0, this.lit.tex); this.tex(p, 'uHist', 1, this.hist[this.hi].tex); this.tex(p, 'uDepth', 2, G.depth);
+      this.tex(p, 'uCur', 0, this.lit.tex); this.tex(p, 'uHist', 1, this.hist[this.hi].tex); this.tex(p, 'uDepth', 2, G.depth); this.tex(p, 'uG3', 3, G.tex[3]);
       gl.uniformMatrix4fv(p.u('uInvVPj'), false, this.invj);
       gl.uniformMatrix4fv(p.u('uPrevVP'), false, this.prevVp);
       gl.uniform2f(p.u('uTexel'), 1 / W, 1 / H);
@@ -12719,6 +12818,166 @@ function IN_clearEdges() {
 }
 
 
+// ═══ TRAFFIC ═══
+// ═══════════════════════════════════════════════════════════════════════
+//  TRAFFIC — cars that drive the avenues.
+//
+//  Every other north-south street has two lanes of traffic, right-hand, around
+//  the camera. Cars keep their distance, brake for whoever steps in front of
+//  them, light the wet road with their headlights and carry their red lamps
+//  behind. They are solid enough to stand on. Only the cars near the camera
+//  exist; a lane fills itself again at its far ends as the camera moves.
+// ═══════════════════════════════════════════════════════════════════════
+
+var TF_RANGE = 170;
+var TF_HX = 1.12, TF_HZ = 2.05, TF_TOP = 1.9;      // a car's half width, half length, roof height
+
+class VxTraffic {
+  constructor() {
+    this.lanes = new Map();
+    this.t = null;                 // the game time of the last update
+    this.seed = 12345;
+    this.cars = 0;
+  }
+
+  rnd() {
+    let t = this.seed += 0x6D2B79F5;
+    t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  }
+
+  newCar(p) {
+    const h = (this.rnd() * 4294967296) >>> 0;
+    const type = DT_carType(h);
+    return { p: p, v: 0, vmax: 8 + this.rnd() * 6, type: type, tint: DT_PAINT[(h >>> 12) % DT_PAINT.length], h: h,
+      braking: false, road: false, roadAt: 1e9, lamp: [0, 0, 0], litAt: 1e9 };
+  }
+
+  gap() { return 15 + Math.pow(this.rnd(), 2) * 40; }
+
+  // keep lanes around the camera, fill and drive them
+  update(time, cam, obstacles, world) {
+    let dt = this.t === null ? 0 : time - this.t;
+    this.t = time;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.1) dt = 0.1;
+    const s0 = Math.floor((cam.x - TF_RANGE) / WG_PITCH), s1 = Math.floor((cam.x + TF_RANGE) / WG_PITCH);
+    const want = new Set();
+    for (let s = s0; s <= s1; s++) {
+      if (!WG_isAvenue(s)) continue;
+      for (const dir of [1, -1]) {
+        const key = s * 2 + (dir > 0 ? 0 : 1);
+        want.add(key);
+        let L = this.lanes.get(key);
+        if (!L) {
+          L = { s: s, dir: dir, x: s * WG_PITCH + (dir > 0 ? 3.5 : 6.5), cars: [] };
+          const camP = cam.z * dir;
+          for (let p = camP - TF_RANGE + this.rnd() * 20; p < camP + TF_RANGE; p += this.gap()) { const c = this.newCar(p); c.v = c.vmax; L.cars.push(c); }
+          this.lanes.set(key, L);
+        }
+        this.drive(L, dt, cam, obstacles);
+      }
+    }
+    for (const k of this.lanes.keys()) if (!want.has(k)) this.lanes.delete(k);
+  }
+
+  drive(L, dt, cam, obstacles) {
+    const cars = L.cars, camP = cam.z * L.dir;
+    if (!cars.length) cars.push(this.newCar(camP));
+    // cars sorted by progress: [0] is the rearmost
+    while (cars[0].p > camP - TF_RANGE + 14) { const c = this.newCar(cars[0].p - this.gap()); c.v = c.vmax; cars.unshift(c); }
+    while (cars[cars.length - 1].p < camP + TF_RANGE - 14) { const c = this.newCar(cars[cars.length - 1].p + this.gap()); c.v = c.vmax; cars.push(c); }
+    while (cars.length > 1 && cars[cars.length - 1].p > camP + TF_RANGE + 60) cars.pop();
+    while (cars.length > 1 && cars[0].p < camP - TF_RANGE - 60) cars.shift();
+    if (dt <= 0) return;
+    for (let i = cars.length - 1; i >= 0; i--) {
+      const c = cars[i];
+      let gap = i < cars.length - 1 ? cars[i + 1].p - c.p - 5.5 : 1e9;
+      for (let k = 0; k < obstacles.length; k++) {
+        const o = obstacles[k];
+        if (Math.abs(o.x - L.x) > 1.9 || o.y > WG_GY + 4.5 || o.y < WG_GY - 2) continue;
+        const ahead = o.z * L.dir - c.p;
+        if (ahead > 0.4 && ahead < 18) gap = Math.min(gap, ahead - 3.4);
+      }
+      const want = NZ_clamp((gap - 0.8) * 1.3, 0, c.vmax);
+      c.braking = want < c.v - 0.4 || c.v < 0.25;
+      c.v = Math.max(0, c.v + NZ_clamp(want - c.v, -24 * dt, 4.5 * dt));
+      c.p += c.v * dt;
+    }
+  }
+
+  // What the renderer needs this frame: the car instances for the detail pass,
+  // headlight spots (nearest first) and small glows (tail lamps, police lights).
+  emit(cam, world, out) {
+    out.cars.length = 0; out.spots.length = 0; out.glows.length = 0;
+    let n = 0;
+    for (const L of this.lanes.values()) {
+      const x = L.x;
+      for (let i = 0; i < L.cars.length; i++) {
+        const c = L.cars[i], z = c.p * L.dir;
+        const dx = x - cam.x, dz = z - cam.z, d2 = dx * dx + dz * dz;
+        if (d2 > 190 * 190) continue;
+        // streets end at water; the bridge carries its own
+        if (Math.abs(c.p - c.roadAt) > 3) {
+          c.roadAt = c.p;
+          const k = WG_colInfo(Math.floor(x), Math.floor(z), TF_col).kind;
+          c.road = k === WG_K.ROAD || k === WG_K.BRIDGE;
+        }
+        if (!c.road) continue;
+        if (d2 < 120 * 120 && Math.abs(c.p - c.litAt) > 2.5) { c.litAt = c.p; this.lampLight(c, x, z, world); }
+        const y = WG_GY + 1;
+        out.cars.push(c.pose || (c.pose = { t: c.type, x: 0, y: y, z: 0, yaw: 0, tint: c.tint, lamp: c.lamp, sky: 0.72, moon: 0.7, ph: c.h & 255, braking: false }));
+        const P = c.pose;
+        P.x = x; P.z = z; P.yaw = L.dir > 0 ? 0 : Math.PI; P.braking = c.braking; P.lamp = c.lamp;
+        n++;
+        if (d2 < 100 * 100) out.spots.push({ x: x, y: y + 0.85, z: z + L.dir * 2.2, dx: 0, dy: -0.13, dz: L.dir * 0.991, r: 2.1, g: 1.85, b: 1.45, range: 28, d2: d2 });
+        if (d2 < 36 * 36) out.glows.push([x, y + 0.9, z - L.dir * 2.45, 1.5, 1.0, 0.07, 0.04, c.braking ? 1.5 : 0.65]);
+        if (c.type === DT.POLICE && d2 < 80 * 80) {
+          const ph = ((this.t || 0) * 1.5 + (c.h & 255) / 255) % 1;
+          out.glows.push([x, y + 2.3, z, 3.4, ph < 0.5 ? 1.0 : 0.1, 0.1, ph < 0.5 ? 0.1 : 1.0, 1.3]);
+        }
+      }
+    }
+    out.spots.sort(function (a, b) { return a.d2 - b.d2; });
+    this.cars = n;
+  }
+
+  // lamp light on a car: the nearby emitters, unshadowed
+  lampLight(c, x, z, world) {
+    let r = 0, g = 0, b = 0;
+    const cx = Math.floor(x / 16), cz = Math.floor(z / 16), y = WG_GY + 2;
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      const ch = world.chunks.get(JB_key(cx + i, cz + j));
+      if (!ch) continue;
+      for (const e of ch.emitters) {
+        const dx = e[0] - x, dy = e[1] - y, dz = e[2] - z, R = e[7], d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= R * R || R < 1) continue;
+        const f = 1 - Math.sqrt(d2) / R, k = f * f * e[6] * 0.8;
+        r += e[3] * k; g += e[4] * k; b += e[5] * k;
+      }
+    }
+    c.lamp[0] = Math.min(1.2, r); c.lamp[1] = Math.min(1.2, g); c.lamp[2] = Math.min(1.2, b);
+  }
+
+  // Cars are solid to the player: stand on a roof and ride it, or be pushed aside.
+  collide(b, dt) {
+    for (const L of this.lanes.values()) {
+      if (Math.abs(b.x - L.x) > TF_HX + 1) continue;
+      for (const c of L.cars) {
+        if (!c.road) continue;
+        const z = c.p * L.dir, base = WG_GY + 1, top = base + TF_TOP;
+        const ox = TF_HX + b.hw - Math.abs(b.x - L.x), oz = TF_HZ + b.hw - Math.abs(b.z - z);
+        if (ox <= 0 || oz <= 0 || b.y >= top || b.y + b.h <= base) continue;
+        if (b.y >= top - 0.6 && b.vy <= 1) { b.y = top; b.vy = 0; b.onGround = true; b.z += L.dir * c.v * dt; }
+        else if (ox < oz) { b.x += b.x >= L.x ? ox : -ox; b.vx = 0; }
+        else { b.z += b.z >= z ? oz : -oz; b.vz = 0; }
+      }
+    }
+  }
+}
+var TF_col = { kind: 0, top: 0, b: null };
+
+
 // ═══ GAME ═══
 // ═══════════════════════════════════════════════════════════════════════
 //  GAME — boot, the state machine, the frame loop, and the hooks the test tools use.
@@ -12888,7 +13147,14 @@ function VX_boot() {
   GS.player.a = sp.a;
   GS.tcam.yaw = Math.PI - sp.a; GS.tcam.pitch = -0.22; GS.tcam.snap(GS.player);
   GS.player.b.vy = 0;
-  VX.rend.extraGlow = function (out, n) { return GS.fx.appendGlows(out, n); };
+  VX.traffic = new VxTraffic();
+  VX.tf = { cars: [], spots: [], glows: [] };
+  VX.rend.extraGlow = function (out, n) {
+    n = GS.fx.appendGlows(out, n);
+    const g = VX.tf.glows, cap = out.length / 8;
+    for (let i = 0; i < g.length && n < cap; i++, n++) out.set(g[i], n * 8);
+    return n;
+  };
 
   VX.saved = VX_saveLoad();
   IN_init(document.getElementById('stage'), canvas);
@@ -13011,6 +13277,7 @@ function VX_simStep(dt) {
   GS.time += dt;
   GS.fx.update(dt);
   pl.update(dt, VX.cam, GS.world, true);
+  if (VX.traffic) VX.traffic.collide(pl.b, dt);
   VX_events();
   if (VX.state === 'play' || VX.state === 'dead') {
     EN_update(dt);
@@ -13224,8 +13491,24 @@ function VX_caps() {
   }
 }
 
+// the avenues' cars: move them with the game clock and hand them to the renderer
+function VX_traffic() {
+  const tf = VX.traffic, pl = GS.player;
+  if (!tf) return;
+  if (VX.state !== 'pause' && VX.state !== 'map') {
+    const obs = [pl.b];
+    for (const e of GS.enemies) if (!e.dead) obs.push(e.b);
+    if (GS.boss && GS.boss.b) obs.push(GS.boss.b);
+    tf.update(VX.time, VX.cam, obs, GS.world);
+  }
+  tf.emit(VX.cam, GS.world, VX.tf);
+  VX.rend.detail.moving = VX.tf.cars;
+  VX.rend.spots = VX.tf.spots;
+}
+
 function VX_draw() {
   VX_caps();
+  VX_traffic();
   VX.rend.beams = WD_beams(); VX.rend.emblem = GS.emblem || null;
   VX.rend.render(VX.cam, VX.world, VX.far, VX_extra);
   if (VX.hideHud) VX.hudCtx.clearRect(0, 0, VX.hud.width, VX.hud.height); else UI_draw(VX.hudCtx, VX.hud.width, VX.hud.height);

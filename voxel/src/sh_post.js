@@ -28,6 +28,7 @@ in vec2 vUV;
 uniform sampler2D uCur;
 uniform sampler2D uHist;
 uniform sampler2D uDepth;
+uniform sampler2D uG3;
 uniform mat4 uInvVPj;
 uniform mat4 uPrevVP;
 uniform vec2 uTexel;
@@ -69,6 +70,7 @@ void main() {
   }
   vec3 mu = m1 / 9.0, sg = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
   float wH = uBlend;
+  if (textureLod(uG3, vUV, 0.0).a > 0.5) wH *= 0.78;          // a thing that moved: trust its new place more
   if (pc.w <= 0.0 || puv.x < 0.0 || puv.x > 1.0 || puv.y < 0.0 || puv.y > 1.0) wH = 0.0;
   vec3 h = toY(history(clamp(puv, vec2(0.0), vec2(1.0))));
   // pull the history into the range its neighbourhood allows: what stops a ghost

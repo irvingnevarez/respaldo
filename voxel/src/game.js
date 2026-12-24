@@ -166,7 +166,14 @@ function VX_boot() {
   GS.player.a = sp.a;
   GS.tcam.yaw = Math.PI - sp.a; GS.tcam.pitch = -0.22; GS.tcam.snap(GS.player);
   GS.player.b.vy = 0;
-  VX.rend.extraGlow = function (out, n) { return GS.fx.appendGlows(out, n); };
+  VX.traffic = new VxTraffic();
+  VX.tf = { cars: [], spots: [], glows: [] };
+  VX.rend.extraGlow = function (out, n) {
+    n = GS.fx.appendGlows(out, n);
+    const g = VX.tf.glows, cap = out.length / 8;
+    for (let i = 0; i < g.length && n < cap; i++, n++) out.set(g[i], n * 8);
+    return n;
+  };
 
   VX.saved = VX_saveLoad();
   IN_init(document.getElementById('stage'), canvas);
@@ -289,6 +296,7 @@ function VX_simStep(dt) {
   GS.time += dt;
   GS.fx.update(dt);
   pl.update(dt, VX.cam, GS.world, true);
+  if (VX.traffic) VX.traffic.collide(pl.b, dt);
   VX_events();
   if (VX.state === 'play' || VX.state === 'dead') {
     EN_update(dt);
@@ -502,8 +510,24 @@ function VX_caps() {
   }
 }
 
+// the avenues' cars: move them with the game clock and hand them to the renderer
+function VX_traffic() {
+  const tf = VX.traffic, pl = GS.player;
+  if (!tf) return;
+  if (VX.state !== 'pause' && VX.state !== 'map') {
+    const obs = [pl.b];
+    for (const e of GS.enemies) if (!e.dead) obs.push(e.b);
+    if (GS.boss && GS.boss.b) obs.push(GS.boss.b);
+    tf.update(VX.time, VX.cam, obs, GS.world);
+  }
+  tf.emit(VX.cam, GS.world, VX.tf);
+  VX.rend.detail.moving = VX.tf.cars;
+  VX.rend.spots = VX.tf.spots;
+}
+
 function VX_draw() {
   VX_caps();
+  VX_traffic();
   VX.rend.beams = WD_beams(); VX.rend.emblem = GS.emblem || null;
   VX.rend.render(VX.cam, VX.world, VX.far, VX_extra);
   if (VX.hideHud) VX.hudCtx.clearRect(0, 0, VX.hud.width, VX.hud.height); else UI_draw(VX.hudCtx, VX.hud.width, VX.hud.height);

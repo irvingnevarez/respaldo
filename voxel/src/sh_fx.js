@@ -14,7 +14,8 @@
 // hood that throws the light downward, the way mist scatters forward, the fog
 // thinning with height). The scene depth cuts the ray short, so a lamp behind a
 // wall glows only where the wall lets it.
-var SH_VOL_VS = SH_HEAD + `
+function SH_volVS(defs) {
+  return SH_HEAD + defs + `
 layout(location = 0) in vec2 aCorner;       // -1..1
 layout(location = 1) in vec4 aPosR;         // light xyz, reach of its glow
 layout(location = 2) in vec4 aColK;         // rgb * intensity, kind (0 hooded lamp, 1 all round)
@@ -24,8 +25,15 @@ uniform vec3 uRight;
 uniform vec3 uUp;
 out vec4 vPosR;
 out vec4 vColK;
+#ifdef Q_SPOT
+uniform vec4 uDirs[16];       // cone axis and the cosine of its edge
+flat out vec4 vDir;
+#endif
 void main() {
   vPosR = aPosR; vColK = aColK;
+#ifdef Q_SPOT
+  vDir = uDirs[gl_InstanceID];
+#endif
   vec3 toL = aPosR.xyz - uCam;
   float dl = length(toL), R = aPosR.w;
   if (dl < R * 1.25) gl_Position = vec4(aCorner, 0.0, 1.0);         // the camera is inside the glow: it fills the screen
@@ -34,11 +42,15 @@ void main() {
     gl_Position = uVP * vec4(aPosR.xyz + (uRight * aCorner.x + uUp * aCorner.y) * k, 1.0);
   }
 }`;
+}
 
 function SH_volFS(defs) {
   return SH_HEAD + defs + `
 in vec4 vPosR;
 in vec4 vColK;
+#ifdef Q_SPOT
+flat in vec4 vDir;
+#endif
 ${SH_COMMON}
 uniform sampler2D uDepth;
 uniform mat4 uInvVP;
@@ -75,7 +87,11 @@ void main() {
     vec3 p = rd * s - L;                                // lamp -> sample
     float d = max(length(p), 1e-3);
     float fall = max(1.0 - d / R, 0.0);
+#ifdef Q_SPOT
+    float cone = smoothstep(vDir.w - 0.04, 1.0, dot(p / d, vDir.xyz)) * 2.2;
+#else
     float cone = vColK.a < 0.5 ? mix(0.16, 1.0, smoothstep(-0.30, 0.70, -p.y / d)) : 1.0;
+#endif
     float fwd = 0.60 + 1.1 * pow(max(dot(p, -rd) / d, 0.0), 3.0);
     acc += fall * fall * cone * fwd * fogDensityAt(uCam.y + rd.y * s);
   }

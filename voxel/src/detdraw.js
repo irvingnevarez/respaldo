@@ -34,7 +34,7 @@ void main() {
   if (bl == 1) col *= iTint.rgb / 255.0;
   else if (bl == 2) emit *= step(fract(uTime * 1.5 + ph), 0.5) + 0.04;
   else if (bl == 3) emit *= step(0.5, fract(uTime * 1.5 + ph)) + 0.04;
-  else if (bl == 7) emit *= mod(iTint.w, 2.0) > 0.5 ? 1.0 : 0.02;           // a parked car's lamps are off
+  else if (bl == 7) emit *= mod(iTint.w, 2.0) > 0.5 ? (iTint.w > 1.5 && aCol.r > aCol.g * 2.0 ? 2.6 : 1.0) : 0.02;   // a parked car's lamps are off; brake lamps flare
   else if (bl >= 4) {                       // a signal head: green, amber, red, half a cycle apart by direction
     float k = fract(uTime / 14.0 + (iExtra.y > 0.5 ? 0.5 : 0.0));
     float on = bl == 6 ? step(k, 0.42) : (bl == 5 ? step(0.42, k) * step(k, 0.50) : step(0.50, k));
@@ -160,7 +160,7 @@ class VxDetail {
     if (t.len + 1 > t.cap) this.grow(t, t.len + 1);
     const i = t.len++, o = i * DT_BYTES, f = t.f32, d = t.data;
     f[i * 7] = e.x; f[i * 7 + 1] = e.y; f[i * 7 + 2] = e.z; f[i * 7 + 3] = e.yaw;
-    d[o + 16] = e.tint[0]; d[o + 17] = e.tint[1]; d[o + 18] = e.tint[2]; d[o + 19] = 1;       // moves
+    d[o + 16] = e.tint[0]; d[o + 17] = e.tint[1]; d[o + 18] = e.tint[2]; d[o + 19] = e.braking ? 3 : 1;       // moves; bit 2: braking
     d[o + 20] = Math.min(255, e.lamp[0] * 127.5); d[o + 21] = Math.min(255, e.lamp[1] * 127.5); d[o + 22] = Math.min(255, e.lamp[2] * 127.5);
     d[o + 23] = Math.min(255, e.sky * 255);
     d[o + 24] = Math.min(255, e.moon * 255); d[o + 25] = e.ph || 0;

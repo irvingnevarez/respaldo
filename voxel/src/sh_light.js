@@ -61,6 +61,10 @@ uniform int uDynN;
 uniform vec4 uCap[8];          // characters: feet xyz, height
 uniform vec4 uCapL[8];         // the light each one blocks: xyz, strength (negative: the moon)
 uniform int uCapN;
+uniform vec4 uSpotP[10];       // headlights and searchlights: xyz, reach
+uniform vec4 uSpotD[10];       // xyz: direction, w: cosine of the outer edge
+uniform vec4 uSpotC[10];       // rgb
+uniform int uSpotN;
 uniform int uDbg;              // a diagnostic view instead of the picture (tools only)
 #ifdef Q_SHADOW
 uniform highp sampler2DShadow uShC;   // both cascades side by side, compared in hardware
@@ -788,6 +792,22 @@ void main() {
     float f = 1.0 - d / R; f *= f;
     light += uDynC[i].rgb * f * max(dot(N, Ld), 0.0);
     spec += uDynC[i].rgb * f * specLobe(N, V, Ld, clamp(aL + 0.3 / max(d, 1.0), 0.0, 1.0), F0v, nv) * uSpec;
+  }
+
+  // headlights and searchlights: a cone, with its highlight stretching along a wet road
+  for (int i = 0; i < 10; i++) {
+    if (i >= uSpotN) break;
+    vec3 Lv = uSpotP[i].xyz - wp;
+    float d = length(Lv), R = uSpotP[i].w;
+    if (d >= R) continue;
+    vec3 Ld = Lv / max(d, 1e-3);
+    float c = dot(-Ld, uSpotD[i].xyz), edge = uSpotD[i].w;
+    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.82 + smoothstep(edge - 0.35, 0.98, c) * 0.18;
+    if (cone <= 0.001) continue;
+    float f = 1.0 - d / R;
+    vec3 C = uSpotC[i].rgb * (f * f * cone);
+    light += C * max(dot(N, Ld), 0.0);
+    spec += C * specLobe(N, V, Ld, clamp(aL + 0.22 / max(d, 1.0), 0.0, 1.0), F0v, nv) * (uSpec * 1.4);
   }
 
   // ── reflections of the world ──

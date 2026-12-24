@@ -9,7 +9,7 @@ const fs = require('fs'), path = require('path');
 const SRC = path.join(__dirname, 'src'), ROOT = __dirname;
 
 const MAIN = ['math', 'noise', 'blocks', 'worldgen', 'landmarks', 'detail', 'bake', 'jobs', 'gl', 'tex', 'shaders', 'sh_light', 'sh_fx', 'sh_post', 'world', 'far', 'detmodels', 'detdraw', 'render',
-  'phys', 'models', 'anim', 'fx', 'enemies', 'player', 'bosses', 'props', 'ui', 'audio', 'input', 'game'];
+  'phys', 'models', 'anim', 'fx', 'enemies', 'player', 'bosses', 'props', 'ui', 'audio', 'input', 'traffic', 'game'];
 const WORKER = ['noise', 'blocks', 'worldgen', 'landmarks', 'detail', 'bake', 'jobs', 'workerboot'];
 const REQUIRED = ['VxFar', 'VxWorld', 'VxRenderer', 'VxCamera', 'BX_bake', 'WG_genChunk', 'SH_lightFS', 'JB_package',
   'Player', 'ThirdCam', 'Enemy', 'VxFx', 'AN_humanoid', 'MD_batman', 'LM_init', 'UI_draw', 'IN_init', 'PH_move'];

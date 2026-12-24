@@ -106,6 +106,19 @@ class VxRenderer {
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
     this.detail = new VxDetail(gl);
+    // headlights and searchlights, filled by the game, nearest first
+    this.spots = [];
+    this.spotP = new Float32Array(40); this.spotD = new Float32Array(40); this.spotC = new Float32Array(40);
+    this.coneData = new Float32Array(8 * 16); this.coneDirs = new Float32Array(4 * 16);
+    this.coneVbo = gl.createBuffer(); this.coneVao = gl.createVertexArray();
+    gl.bindVertexArray(this.coneVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.coneData.byteLength, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+    gl.bindVertexArray(null);
     this.variants = {};          // programs compiled per quality setting, on first use
     this.emptyVao = gl.createVertexArray();
 
@@ -331,10 +344,17 @@ class VxRenderer {
       }
       return this.variants[key];
     }
+    if (kind === 'spot') {
+      const n = Math.max(1, Q.vol | 0), jit = Q.taa ? 1 : 0;
+      key = 'spot:' + n + ':' + jit;
+      const d = '#define Q_SPOT 1\n';
+      make = () => GL_prog(gl, SH_volVS(d), SH_volFS(d + '#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
+      return this.variants[key] || (this.variants[key] = make());
+    }
     if (kind === 'vol') {
       const n = Math.max(1, Q.vol | 0), jit = Q.taa ? 1 : 0;
       key = 'vol:' + n + ':' + jit;
-      make = () => GL_prog(gl, SH_VOL_VS, SH_volFS('#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
+      make = () => GL_prog(gl, SH_volVS(''), SH_volFS('#define Q_VOL ' + n + '\n' + (jit ? '#define Q_JIT 1\n' : '')), key);
     } else {
       const fxaa = Q.taa ? 0 : 1;
       key = 'final:' + fxaa;
@@ -682,6 +702,14 @@ class VxRenderer {
       this.capL[i * 4] = c.lx; this.capL[i * 4 + 1] = c.ly; this.capL[i * 4 + 2] = c.lz; this.capL[i * 4 + 3] = c.s;
     }
     gl.uniform4fv(p.u('uCap[0]'), this.capA); gl.uniform4fv(p.u('uCapL[0]'), this.capL); gl.uniform1i(p.u('uCapN'), nc);
+    const ns = Math.min(10, this.spots.length);
+    for (let i = 0; i < ns; i++) {
+      const s = this.spots[i];
+      this.spotP[i * 4] = s.x; this.spotP[i * 4 + 1] = s.y; this.spotP[i * 4 + 2] = s.z; this.spotP[i * 4 + 3] = s.range;
+      this.spotD[i * 4] = s.dx; this.spotD[i * 4 + 1] = s.dy; this.spotD[i * 4 + 2] = s.dz; this.spotD[i * 4 + 3] = s.edge === undefined ? 0.84 : s.edge;
+      this.spotC[i * 4] = s.r; this.spotC[i * 4 + 1] = s.g; this.spotC[i * 4 + 2] = s.b; this.spotC[i * 4 + 3] = 0;
+    }
+    gl.uniform4fv(p.u('uSpotP[0]'), this.spotP); gl.uniform4fv(p.u('uSpotD[0]'), this.spotD); gl.uniform4fv(p.u('uSpotC[0]'), this.spotC); gl.uniform1i(p.u('uSpotN'), ns);
     // a variant with shadows must find a depth texture on its shadow samplers, never a colour one
     const shOn = !!(p.hasShadow && this.sh);
     if (shOn) {
@@ -714,6 +742,39 @@ class VxRenderer {
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.glowData, 0, nVol * 8);
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nVol);
       this.stats.vol = nVol;
+    }
+    // headlight cones in the wet air
+    if (this.spots.length && Q.vol > 0 && P.vol > 0) {
+      let nc2 = 0;
+      for (let i = 0; i < this.spots.length && nc2 < 16; i++) {
+        const s = this.spots[i];
+        const reach = s.glow === undefined ? 9 : s.glow;
+        if (reach <= 0) continue;
+        const q = nc2 * 8, c = this.coneData;
+        c[q] = s.x; c[q + 1] = s.y; c[q + 2] = s.z; c[q + 3] = reach;
+        c[q + 4] = s.r * 0.36; c[q + 5] = s.g * 0.36; c[q + 6] = s.b * 0.36; c[q + 7] = 1;
+        this.coneDirs[nc2 * 4] = s.dx; this.coneDirs[nc2 * 4 + 1] = s.dy; this.coneDirs[nc2 * 4 + 2] = s.dz; this.coneDirs[nc2 * 4 + 3] = (s.edge === undefined ? 0.84 : s.edge) + 0.06;
+        nc2++;
+      }
+      if (nc2) {
+        p = this.variant('spot');
+        gl.useProgram(p.id);
+        this.common(p, cam);
+        gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
+        gl.uniformMatrix4fv(p.u('uInvVP'), false, this.invj);
+        gl.uniform3f(p.u('uRight'), cam.rx, cam.ry, cam.rz);
+        gl.uniform3f(p.u('uUp'), cam.ux, cam.uy, cam.uz);
+        gl.uniform2f(p.u('uInvRes'), 1 / W, 1 / H);
+        gl.uniform2f(p.u('uNF'), cam.near, cam.far);
+        gl.uniform1f(p.u('uFrame'), this.frame % 64);
+        gl.uniform1f(p.u('uVolK'), P.vol * (0.75 + 0.5 * Math.min(1, P.rainAlpha)));
+        gl.uniform4fv(p.u('uDirs[0]'), this.coneDirs);
+        this.tex(p, 'uDepth', 0, G.depth);
+        gl.bindVertexArray(this.coneVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.coneData, 0, nc2 * 8);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, nc2);
+      }
     }
     const beams = this.beams || (this.beam.on ? [{ p0: this.beam.p0, p1: this.beam.p1, tint: [1, 0.93, 0.62], w: 1.4, w1: 16 }] : []);
     if (beams.length) {
@@ -757,7 +818,7 @@ class VxRenderer {
       gl.viewport(0, 0, W, H);
       p = this.prog.taa;
       gl.useProgram(p.id);
-      this.tex(p, 'uCur', 0, this.lit.tex); this.tex(p, 'uHist', 1, this.hist[this.hi].tex); this.tex(p, 'uDepth', 2, G.depth);
+      this.tex(p, 'uCur', 0, this.lit.tex); this.tex(p, 'uHist', 1, this.hist[this.hi].tex); this.tex(p, 'uDepth', 2, G.depth); this.tex(p, 'uG3', 3, G.tex[3]);
       gl.uniformMatrix4fv(p.u('uInvVPj'), false, this.invj);
       gl.uniformMatrix4fv(p.u('uPrevVP'), false, this.prevVp);
       gl.uniform2f(p.u('uTexel'), 1 / W, 1 / H);
