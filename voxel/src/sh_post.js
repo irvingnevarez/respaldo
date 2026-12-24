@@ -225,7 +225,42 @@ uniform vec3 uLift;
 uniform vec3 uGain;
 uniform float uFade;
 uniform vec4 uHurt;
+uniform float uDrops;       // rain on the lens, 0..1
+uniform float uTime;
+uniform float uAspect;
 layout(location = 0) out vec4 oColor;
+
+float dropHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 dropHash2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+// A few drops of rain that land on the lens, sit, sometimes slide, and dry. Each
+// bends the picture behind it; returns the offset to sample with.
+vec2 lensDrops(vec2 uv, out float mask, out float glint) {
+  mask = 0.0; glint = 0.0;
+  vec2 off = vec2(0.0);
+  for (int k = 0; k < 2; k++) {
+    float sc = k == 0 ? 4.5 : 8.0;
+    vec2 g = vec2(uv.x * uAspect, uv.y) * sc + float(k) * 0.43;
+    vec2 id = floor(g);
+    float h = dropHash(id + float(k) * 17.0);
+    float life = fract(uTime * (0.06 + 0.05 * fract(h * 5.3)) + h * 7.0);
+    float cycle = floor(uTime * (0.06 + 0.05 * fract(h * 5.3)) + h * 7.0);
+    vec2 r2 = dropHash2(id + cycle * 3.1 + float(k) * 41.0);
+    vec2 c = r2 * 0.56 + 0.22;
+    c.y -= life * life * 0.16 * step(0.72, fract(h * 13.0));
+    vec2 d = (fract(g) - c) * vec2(1.0, 0.86);
+    // not a circle: water clings unevenly
+    float ang = atan(d.y, d.x);
+    float r = (0.040 + 0.075 * fract(r2.x * 9.7)) * (1.0 + 0.18 * sin(ang * 3.0 + h * 31.0) + 0.09 * sin(ang * 5.0 + r2.y * 17.0));
+    float exist = step(1.0 - 0.09 * uDrops, fract(r2.y * 7.9 + h));
+    float live = exist * (1.0 - smoothstep(0.65, 1.0, life)) * smoothstep(0.0, 0.03, life);
+    float a = (1.0 - smoothstep(r * 0.62, r, length(d))) * live;
+    if (a > mask) {
+      mask = a; off = -d / sc * vec2(1.0 / uAspect, 1.0) * 1.9;
+      glint = (1.0 - smoothstep(0.0, r * 0.28, length(d - vec2(-0.30, 0.38) * r))) * live;
+    }
+  }
+  return off * mask;
+}
 
 // ACES, the fitted version with the input and output transforms (Stephen Hill):
 // unlike the one-line curve it lets a saturated light bleach toward white as it
@@ -241,8 +276,19 @@ void main() {
   vec2 q = vUV * 2.0 - 1.0;
   // a lens does not bring all colours to quite the same place, least of all in the corners
   vec2 ca = q * dot(q, q) * uCA;
-  vec3 c = vec3(texture(uScene, vUV - ca).r, texture(uScene, vUV).g, texture(uScene, vUV + ca).b);
-  vec3 bloom = texture(uBloom, vUV).rgb;
+  float drop = 0.0, glint = 0.0;
+  vec2 uv = vUV;
+  if (uDrops > 0.01) uv += lensDrops(vUV, drop, glint);
+  vec3 c = vec3(texture(uScene, uv - ca).r, texture(uScene, uv).g, texture(uScene, uv + ca).b);
+  if (drop > 0.01) {
+    // out of focus inside the drop, darker at its rim, one small highlight
+    vec2 px = vec2(0.0045 / uAspect, 0.0045);
+    vec3 soft = (texture(uScene, uv + px).rgb + texture(uScene, uv - px).rgb + texture(uScene, uv + px * vec2(1.0, -1.0)).rgb + texture(uScene, uv - px * vec2(1.0, -1.0)).rgb) * 0.25;
+    c = mix(c, soft, drop * 0.8);
+    c *= 1.0 - 0.28 * drop * (1.0 - drop) * 4.0 * 0.5;
+    c += soft * glint * 0.9;
+  }
+  vec3 bloom = texture(uBloom, uv).rgb;
   c = mix(c, bloom, uBloomAmt);
   c += texture(uStreak, vUV).rgb * vec3(0.55, 0.75, 1.0) * uStreakAmt;
   c *= uExposure * texelFetch(uExpo, ivec2(0), 0).r;
@@ -252,6 +298,8 @@ void main() {
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = mix(vec3(l), c, uSat);
   c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
+  // cool shadows against warm lights, as night city films are graded
+  c *= mix(vec3(0.95, 1.0, 1.06), vec3(1.045, 1.0, 0.95), smoothstep(0.12, 0.70, l));
   float v = 1.0 - dot(q * vec2(0.92, 1.0), q * vec2(0.92, 1.0)) * uVig;
   c *= clamp(v, 0.0, 1.0);
   c = mix(c, uHurt.rgb, uHurt.a * smoothstep(0.35, 1.45, length(q)));

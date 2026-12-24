@@ -275,6 +275,10 @@ function AU_update(dt) {
   if (AU.thunderT <= 0) {
     AU.thunderT = 24 + Math.random() * 36;
     AU.flashT = 0; AU.rumble = 0.7 + Math.random() * 1.6;
+    // the stroke falls somewhere ahead of the camera, so that it is usually seen
+    const c = VX.cam, az = Math.atan2(c.fz, c.fx) + (Math.random() * 2 - 1) * 0.8;
+    const P = VX.rend.P;
+    P.boltX = Math.cos(az); P.boltZ = Math.sin(az); P.boltSeed = 1 + Math.random() * 90;
   }
   if (AU.flashT >= 0) {
     AU.flashT += dt;

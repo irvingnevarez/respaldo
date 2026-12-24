@@ -39,6 +39,7 @@ uniform float uTime;
 uniform float uCloudH;
 uniform float uStorm;
 uniform float uBolt;      // lightning, 0..1
+uniform vec3 uBoltD;      // the stroke: its direction (x, z) and a seed
 
 // Exponential height fog, integrated along the ray from the camera to p. Fog pools
 // near the street and thins with altitude, so a ray that spends its length in clean
@@ -109,6 +110,34 @@ vec4 cloudDeck(vec3 d, float height, float cov, float seed) {
   float a = dens * smoothstep(0.012, 0.15, d.y) * 0.94;
   return vec4(c * a, a);
 }
+// the stroke itself: a jagged line from the cloud deck to the ground, with two forks
+float boltNoise(float x, float seed) {
+  float i = floor(x), f = x - i;
+  return mix(h21(vec2(i, seed)), h21(vec2(i + 1.0, seed)), f) - 0.5;
+}
+float boltPath(float h, float seed) {
+  return boltNoise(h * 13.0, seed) * 0.10 + boltNoise(h * 41.0, seed + 7.0) * 0.032 + boltNoise(h * 140.0, seed + 13.0) * 0.009;
+}
+vec3 boltStroke(vec3 d) {
+  if (uBolt < 0.05 || d.y > 0.55 || dot(d.xz, uBoltD.xy) < 0.0) return vec3(0.0);
+  vec2 f = d.xz / max(length(d.xz), 1e-4);
+  float az = atan(f.y * uBoltD.x - f.x * uBoltD.y, dot(f, uBoltD.xy));
+  if (abs(az) > 0.5) return vec3(0.0);
+  float h = d.y, seed = uBoltD.z;
+  float fade = 1.0 - smoothstep(0.34, 0.55, h);
+  float dist = abs(az - boltPath(h, seed));
+  float core = 1.0 - smoothstep(0.0008, 0.0030, dist);
+  float glow = exp(-dist * 38.0);
+  for (int k = 0; k < 2; k++) {
+    float top = 0.14 + 0.13 * float(k), len = 0.09 + 0.05 * float(k);
+    if (h > top || h < top - len) continue;
+    float x = boltPath(top, seed) + (top - h) * (k == 0 ? 0.85 : -0.70) + (boltPath(h, seed + 31.0 + float(k)) - boltPath(top, seed + 31.0 + float(k))) * 0.55;
+    float bd = abs(az - x), thin = (h - (top - len)) / len;
+    core = max(core, (1.0 - smoothstep(0.0004, 0.0022, bd)) * 0.55 * thin);
+    glow = max(glow, exp(-bd * 70.0) * 0.45 * thin);
+  }
+  return vec3(0.72, 0.82, 1.0) * uBolt * fade * (core * 16.0 + glow * 0.55);
+}
 vec3 skyColor(vec3 d, float stars) {
   float h = d.y;
   vec3 col = skyGradient(d);
@@ -140,7 +169,7 @@ vec3 skyColor(vec3 d, float stars) {
   // Low in the sky you look through as much haze as the far city does, so the
   // horizon takes the colour of the fog and the skyline dissolves into it instead
   // of standing pale against dark cloud.
-  return mix(col, fogColor(d), exp(-max(h, 0.0) * 6.5) * 0.94);
+  return mix(col, fogColor(d), exp(-max(h, 0.0) * 6.5) * 0.94) + boltStroke(d);
 }
 vec2 envUV(vec3 d) { return vec2(atan(d.z, d.x) * 0.15915494 + 0.5, d.y * 0.5 + 0.5); }
 `;

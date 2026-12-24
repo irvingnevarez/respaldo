@@ -106,6 +106,7 @@ class VxRenderer {
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
     this.detail = new VxDetail(gl);
+    this.steam = new VxSteam(this);
     // headlights and searchlights, filled by the game, nearest first
     this.spots = [];
     this.spotP = new Float32Array(40); this.spotD = new Float32Array(40); this.spotC = new Float32Array(40);
@@ -200,7 +201,7 @@ class VxRenderer {
     this.rain = true;
     this.beam = { on: true, p0: [0, 0, 0], p1: [0, 0, 0] };
     this.P = VxRenderer.defaults();
-    this.Q = { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
+    this.Q = { props: 120, steam: 176, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
     this.stats = { lights: 0, vol: 0, shadowDraws: 0 };
     this.lastCam = null;
     // GPU time per frame, where the browser will tell us (it is what the quality
@@ -234,7 +235,7 @@ class VxRenderer {
       skyTint: [0.60, 0.70, 0.90], skyI: 2.1, blockI: 1.0,
       fog: [0.082, 0.082, 0.092], fogD: 0.017, fogK: 0.045, fogB: 0.0010, fogBase: 22, fogFar: 4.6, mblur: 0.5,
       horizon: [0.046, 0.058, 0.076], zenith: [0.005, 0.009, 0.019],
-      cloudH: 175, storm: 0, flash: 0,
+      cloudH: 175, storm: 0, flash: 0, boltX: 0, boltZ: -1, boltSeed: 1,
       bevel: 0.6, wet: 1.0, spec: 0.55, vol: 0.16, rainLit: 0.55,
       exposure: 2.9, autoExp: 1, expKey: 0.060, bloom: 0.50, streak: 0.5, ca: 0.0011, sharp: 0.45,
       bloomThr: 0.95, bloomKnee: 0.55,
@@ -374,6 +375,7 @@ class VxRenderer {
     gl.uniform1f(p.u('uCloudH'), P.cloudH);
     gl.uniform1f(p.u('uStorm'), P.storm);
     gl.uniform1f(p.u('uBolt'), P.flash);
+    gl.uniform3f(p.u('uBoltD'), P.boltX, P.boltZ, P.boltSeed);
     gl.uniform3f(p.u('uFog'), P.fog[0], P.fog[1], P.fog[2]);
     gl.uniform1f(p.u('uFogD'), P.fogD);
     gl.uniform1f(p.u('uFogK'), P.fogK);
@@ -724,6 +726,7 @@ class VxRenderer {
 
     // ── light in the air, beams ──
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    this.steam.draw(cam, G.depth, this.noiseA);
     if (nVol > 0 && Q.vol > 0 && P.vol > 0) {
       p = this.variant('vol');
       gl.useProgram(p.id);
@@ -882,10 +885,10 @@ class VxRenderer {
       gl.disable(gl.BLEND);
     }
     gl.bindVertexArray(null);
-    this.post2(scene);
+    this.post2(scene, cam);
   }
 
-  post2(S) {
+  post2(S, cam) {
     const gl = this.gl, P = this.P, Q = this.Q, B = this.bloom;
     gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
 
@@ -956,6 +959,10 @@ class VxRenderer {
     gl.uniform3f(p.u('uGain'), P.gain[0], P.gain[1], P.gain[2]);
     gl.uniform1f(p.u('uFade'), P.fade);
     gl.uniform4f(p.u('uHurt'), P.hurt[0], P.hurt[1], P.hurt[2], P.hurt[3]);
+    // drops on the lens: more of them when it looks up into the rain
+    gl.uniform1f(p.u('uDrops'), this.rain && Q.drops !== 0 ? Math.min(1, P.rainAlpha) * (0.35 + 0.65 * NZ_clamp(cam.fy * 1.7, 0, 1)) : 0);
+    gl.uniform1f(p.u('uTime'), this.time);
+    gl.uniform1f(p.u('uAspect'), this.w / this.h);
     this.fullscreen();
 
     // sharpen (or FXAA), grain and dither onto the screen

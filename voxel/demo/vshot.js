@@ -28,6 +28,8 @@ const SCENES = {
   ras:     [30, 60, 40, 3.14, 0.02, {}],
   calle:   [5, 28.6, 70, 0.0, -0.02, {}],
   coches:  [16, 29.4, 52.5, 1.5708, -0.13, {}],
+  heli:    [197, 29.2, 180, 1.96, 0.66, {}],
+  foco:    [197, 30.5, 180, 2.27, -0.12, {}],
   coches2: [53, 29.6, 45, 0.0, -0.1, {}],
   callejon: [42, 33, 52, 1.55, 0.08, {}],
   fachada: [8.5, 36, 76, -1.57, 0.02, {}],
@@ -50,6 +52,8 @@ const WANT = process.argv.slice(3).length ? process.argv.slice(3) : ['spawn', 'c
   await p.goto('file://' + PAGE, { waitUntil: 'load' });
   await p.waitForFunction(() => window.__vx, null, { timeout: 20000 });
   await p.evaluate(q => { __vx.start(); __vx.hideHud(true); if (q !== undefined && q !== null) __vx.quality(+q); }, QUALITY === undefined ? null : QUALITY);
+  // VX_CLEAN: the city alone, with no character and no sign in the sky
+  if (process.env.VX_CLEAN) await p.evaluate(() => { __vx.vx().noPlayer = true; Object.defineProperty(__vx.gs(), 'emblem', { get: () => null, set: () => {}, configurable: true }); });
   for (const name of WANT) {
     const sc = SCENES[name];
     if (!sc) { console.log('  escena desconocida: ' + name); continue; }

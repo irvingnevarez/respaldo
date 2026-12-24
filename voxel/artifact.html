@@ -5008,6 +5008,7 @@ uniform float uTime;
 uniform float uCloudH;
 uniform float uStorm;
 uniform float uBolt;      // lightning, 0..1
+uniform vec3 uBoltD;      // the stroke: its direction (x, z) and a seed
 
 // Exponential height fog, integrated along the ray from the camera to p. Fog pools
 // near the street and thins with altitude, so a ray that spends its length in clean
@@ -5078,6 +5079,34 @@ vec4 cloudDeck(vec3 d, float height, float cov, float seed) {
   float a = dens * smoothstep(0.012, 0.15, d.y) * 0.94;
   return vec4(c * a, a);
 }
+// the stroke itself: a jagged line from the cloud deck to the ground, with two forks
+float boltNoise(float x, float seed) {
+  float i = floor(x), f = x - i;
+  return mix(h21(vec2(i, seed)), h21(vec2(i + 1.0, seed)), f) - 0.5;
+}
+float boltPath(float h, float seed) {
+  return boltNoise(h * 13.0, seed) * 0.10 + boltNoise(h * 41.0, seed + 7.0) * 0.032 + boltNoise(h * 140.0, seed + 13.0) * 0.009;
+}
+vec3 boltStroke(vec3 d) {
+  if (uBolt < 0.05 || d.y > 0.55 || dot(d.xz, uBoltD.xy) < 0.0) return vec3(0.0);
+  vec2 f = d.xz / max(length(d.xz), 1e-4);
+  float az = atan(f.y * uBoltD.x - f.x * uBoltD.y, dot(f, uBoltD.xy));
+  if (abs(az) > 0.5) return vec3(0.0);
+  float h = d.y, seed = uBoltD.z;
+  float fade = 1.0 - smoothstep(0.34, 0.55, h);
+  float dist = abs(az - boltPath(h, seed));
+  float core = 1.0 - smoothstep(0.0008, 0.0030, dist);
+  float glow = exp(-dist * 38.0);
+  for (int k = 0; k < 2; k++) {
+    float top = 0.14 + 0.13 * float(k), len = 0.09 + 0.05 * float(k);
+    if (h > top || h < top - len) continue;
+    float x = boltPath(top, seed) + (top - h) * (k == 0 ? 0.85 : -0.70) + (boltPath(h, seed + 31.0 + float(k)) - boltPath(top, seed + 31.0 + float(k))) * 0.55;
+    float bd = abs(az - x), thin = (h - (top - len)) / len;
+    core = max(core, (1.0 - smoothstep(0.0004, 0.0022, bd)) * 0.55 * thin);
+    glow = max(glow, exp(-bd * 70.0) * 0.45 * thin);
+  }
+  return vec3(0.72, 0.82, 1.0) * uBolt * fade * (core * 16.0 + glow * 0.55);
+}
 vec3 skyColor(vec3 d, float stars) {
   float h = d.y;
   vec3 col = skyGradient(d);
@@ -5109,7 +5138,7 @@ vec3 skyColor(vec3 d, float stars) {
   // Low in the sky you look through as much haze as the far city does, so the
   // horizon takes the colour of the fog and the skyline dissolves into it instead
   // of standing pale against dark cloud.
-  return mix(col, fogColor(d), exp(-max(h, 0.0) * 6.5) * 0.94);
+  return mix(col, fogColor(d), exp(-max(h, 0.0) * 6.5) * 0.94) + boltStroke(d);
 }
 vec2 envUV(vec3 d) { return vec2(atan(d.z, d.x) * 0.15915494 + 0.5, d.y * 0.5 + 0.5); }
 `;
@@ -6127,7 +6156,8 @@ void main() {
     if (d >= R) continue;
     vec3 Ld = Lv / max(d, 1e-3);
     float c = dot(-Ld, uSpotD[i].xyz), edge = uSpotD[i].w;
-    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.82 + smoothstep(edge - 0.35, 0.98, c) * 0.18;
+    // a hot centre and a spill around it, both as wide as the lamp's own cone
+    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.84 + smoothstep(edge - (1.0 - edge) * 2.2, edge + (1.0 - edge) * 0.9, c) * 0.16;
     if (cone <= 0.001) continue;
     float f = 1.0 - d / R;
     vec3 C = uSpotC[i].rgb * (f * f * cone);
@@ -6701,7 +6731,42 @@ uniform vec3 uLift;
 uniform vec3 uGain;
 uniform float uFade;
 uniform vec4 uHurt;
+uniform float uDrops;       // rain on the lens, 0..1
+uniform float uTime;
+uniform float uAspect;
 layout(location = 0) out vec4 oColor;
+
+float dropHash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 dropHash2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+// A few drops of rain that land on the lens, sit, sometimes slide, and dry. Each
+// bends the picture behind it; returns the offset to sample with.
+vec2 lensDrops(vec2 uv, out float mask, out float glint) {
+  mask = 0.0; glint = 0.0;
+  vec2 off = vec2(0.0);
+  for (int k = 0; k < 2; k++) {
+    float sc = k == 0 ? 4.5 : 8.0;
+    vec2 g = vec2(uv.x * uAspect, uv.y) * sc + float(k) * 0.43;
+    vec2 id = floor(g);
+    float h = dropHash(id + float(k) * 17.0);
+    float life = fract(uTime * (0.06 + 0.05 * fract(h * 5.3)) + h * 7.0);
+    float cycle = floor(uTime * (0.06 + 0.05 * fract(h * 5.3)) + h * 7.0);
+    vec2 r2 = dropHash2(id + cycle * 3.1 + float(k) * 41.0);
+    vec2 c = r2 * 0.56 + 0.22;
+    c.y -= life * life * 0.16 * step(0.72, fract(h * 13.0));
+    vec2 d = (fract(g) - c) * vec2(1.0, 0.86);
+    // not a circle: water clings unevenly
+    float ang = atan(d.y, d.x);
+    float r = (0.040 + 0.075 * fract(r2.x * 9.7)) * (1.0 + 0.18 * sin(ang * 3.0 + h * 31.0) + 0.09 * sin(ang * 5.0 + r2.y * 17.0));
+    float exist = step(1.0 - 0.09 * uDrops, fract(r2.y * 7.9 + h));
+    float live = exist * (1.0 - smoothstep(0.65, 1.0, life)) * smoothstep(0.0, 0.03, life);
+    float a = (1.0 - smoothstep(r * 0.62, r, length(d))) * live;
+    if (a > mask) {
+      mask = a; off = -d / sc * vec2(1.0 / uAspect, 1.0) * 1.9;
+      glint = (1.0 - smoothstep(0.0, r * 0.28, length(d - vec2(-0.30, 0.38) * r))) * live;
+    }
+  }
+  return off * mask;
+}
 
 // ACES, the fitted version with the input and output transforms (Stephen Hill):
 // unlike the one-line curve it lets a saturated light bleach toward white as it
@@ -6717,8 +6782,19 @@ void main() {
   vec2 q = vUV * 2.0 - 1.0;
   // a lens does not bring all colours to quite the same place, least of all in the corners
   vec2 ca = q * dot(q, q) * uCA;
-  vec3 c = vec3(texture(uScene, vUV - ca).r, texture(uScene, vUV).g, texture(uScene, vUV + ca).b);
-  vec3 bloom = texture(uBloom, vUV).rgb;
+  float drop = 0.0, glint = 0.0;
+  vec2 uv = vUV;
+  if (uDrops > 0.01) uv += lensDrops(vUV, drop, glint);
+  vec3 c = vec3(texture(uScene, uv - ca).r, texture(uScene, uv).g, texture(uScene, uv + ca).b);
+  if (drop > 0.01) {
+    // out of focus inside the drop, darker at its rim, one small highlight
+    vec2 px = vec2(0.0045 / uAspect, 0.0045);
+    vec3 soft = (texture(uScene, uv + px).rgb + texture(uScene, uv - px).rgb + texture(uScene, uv + px * vec2(1.0, -1.0)).rgb + texture(uScene, uv - px * vec2(1.0, -1.0)).rgb) * 0.25;
+    c = mix(c, soft, drop * 0.8);
+    c *= 1.0 - 0.28 * drop * (1.0 - drop) * 4.0 * 0.5;
+    c += soft * glint * 0.9;
+  }
+  vec3 bloom = texture(uBloom, uv).rgb;
   c = mix(c, bloom, uBloomAmt);
   c += texture(uStreak, vUV).rgb * vec3(0.55, 0.75, 1.0) * uStreakAmt;
   c *= uExposure * texelFetch(uExpo, ivec2(0), 0).r;
@@ -6728,6 +6804,8 @@ void main() {
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = mix(vec3(l), c, uSat);
   c = clamp((c - 0.5) * uContrast + 0.5, 0.0, 1.0);
+  // cool shadows against warm lights, as night city films are graded
+  c *= mix(vec3(0.95, 1.0, 1.06), vec3(1.045, 1.0, 0.95), smoothstep(0.12, 0.70, l));
   float v = 1.0 - dot(q * vec2(0.92, 1.0), q * vec2(0.92, 1.0)) * uVig;
   c *= clamp(v, 0.0, 1.0);
   c = mix(c, uHurt.rgb, uHurt.a * smoothstep(0.35, 1.45, length(q)));
@@ -7821,6 +7899,233 @@ class VxDetail {
 }
 
 
+// ═══ AMBIENCE ═══
+// ═══════════════════════════════════════════════════════════════════════
+//  AMBIENCE — what moves in the city besides the people in it: steam rising
+//  from manholes and roof vents, and a police helicopter that circles overhead
+//  and sweeps the streets with its searchlight.
+// ═══════════════════════════════════════════════════════════════════════
+
+var AM_PUFFS = 8;               // puffs alive over one vent
+var AM_STEAM_MAX = 224;
+
+var SH_STEAM_VS = SH_HEAD + `
+layout(location = 0) in vec2 aCorner;
+layout(location = 1) in vec4 aPosR;       // centre, radius
+layout(location = 2) in vec4 aColA;       // light on it, opacity
+layout(location = 3) in vec2 aSeed;       // place in the noise, turn
+uniform mat4 uVP;
+uniform vec3 uRight;
+uniform vec3 uUp;
+out vec4 vColA;
+out vec2 vUV;
+out vec2 vN;
+void main() {
+  float c = cos(aSeed.y), s = sin(aSeed.y);
+  vUV = aCorner;
+  vN = mat2(c, s, -s, c) * aCorner * 0.5 + aSeed.x;
+  vColA = aColA;
+  gl_Position = uVP * vec4(aPosR.xyz + (uRight * aCorner.x + uUp * aCorner.y) * aPosR.w, 1.0);
+}`;
+
+var SH_STEAM_FS = SH_HEAD + `
+in vec4 vColA;
+in vec2 vUV;
+in vec2 vN;
+uniform sampler2D uDepth;
+uniform sampler2D uNoiseA;
+uniform vec2 uNF;
+layout(location = 0) out vec4 oColor;
+float linZ(float d) { return uNF.x * uNF.y / (uNF.y - d * (uNF.y - uNF.x)); }
+void main() {
+  float r = length(vUV);
+  if (r >= 1.0) discard;
+  float sd = texelFetch(uDepth, ivec2(gl_FragCoord.xy), 0).r;
+  float soft = clamp((linZ(sd) - linZ(gl_FragCoord.z)) * 1.6, 0.0, 1.0);      // no hard edge where it meets a wall
+  float n = textureLod(uNoiseA, vN * 0.55, 0.0).r, m = textureLod(uNoiseA, vN * 1.7 + 0.37, 0.0).g;
+  float a = vColA.a * (1.0 - smoothstep(0.2, 1.0, r)) * smoothstep(0.22, 0.78, n * 0.65 + m * 0.55) * soft;
+  if (a < 0.004) discard;
+  oColor = vec4(vColA.rgb * a, a);                                            // premultiplied
+}`;
+
+class VxSteam {
+  constructor(r) {
+    const gl = r.gl;
+    this.r = r;
+    this.prog = GL_prog(gl, SH_STEAM_VS, SH_STEAM_FS, 'steam');
+    this.data = new Float32Array(AM_STEAM_MAX * 10);
+    this.n = 0;
+    this.cache = new WeakMap();
+    this.vao = gl.createVertexArray();
+    gl.bindVertexArray(this.vao);
+    const q = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, q);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    this.vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 40, 0); gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 40, 16); gl.vertexAttribDivisor(2, 1);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 40, 32); gl.vertexAttribDivisor(3, 1);
+    gl.bindVertexArray(null);
+  }
+
+  // the vents of a chunk: [x, y, z, lamp r g b, phase], from its detail instances
+  vents(c) {
+    const d = c.detail;
+    if (!d || !d.n) return null;
+    let v = this.cache.get(d);
+    if (v) return v;
+    v = [];
+    const f = new Float32Array(d.data.buffer, d.data.byteOffset, d.n * (DT_BYTES / 4));
+    for (let k = 0; k < d.table.length; k += 3) {
+      const type = d.table[k];
+      if (type !== DT.MANHOLE && type !== DT.ROOFVENT) continue;
+      for (let i = d.table[k + 1], end = i + d.table[k + 2]; i < end; i++) {
+        const x = f[i * 7], y = f[i * 7 + 1], z = f[i * 7 + 2], o = i * DT_BYTES;
+        const h = (Math.imul(Math.floor(x), 73856093) ^ Math.imul(Math.floor(z), 19349663)) >>> 0;
+        if (h % 5 > (type === DT.MANHOLE ? 2 : 0)) continue;        // not every cover leaks
+        v.push({ x: x, y: y + (type === DT.MANHOLE ? 0.1 : 0.7), z: z, lr: d.data[o + 20] / 127.5, lg: d.data[o + 21] / 127.5, lb: d.data[o + 22] / 127.5, ph: (h % 997) / 997 });
+      }
+    }
+    this.cache.set(d, v);
+    return v;
+  }
+
+  // Puffs are a pure function of the clock: nothing is simulated or remembered.
+  update(world, cam, time, spots, fog) {
+    this.n = 0;
+    const max = this.r.Q.steam === undefined ? 160 : this.r.Q.steam;      // set by the quality level
+    if (max <= 0) return;
+    const near = [];
+    for (const c of world.chunks.values()) {
+      const dx = c.cx * 16 + 8 - cam.x, dz = c.cz * 16 + 8 - cam.z;
+      if (dx * dx + dz * dz > 80 * 80) continue;
+      const v = this.vents(c);
+      if (!v) continue;
+      for (const s of v) {
+        const ex = s.x - cam.x, ey = s.y - cam.y, ez = s.z - cam.z, d2 = ex * ex + ey * ey + ez * ez;
+        if (d2 > 70 * 70 || (ex * cam.fx + ey * cam.fy + ez * cam.fz < -4)) continue;
+        s.d2 = d2; near.push(s);
+      }
+    }
+    near.sort(function (a, b) { return a.d2 - b.d2; });
+    const count = Math.min(near.length, Math.floor(Math.min(max, AM_STEAM_MAX) / AM_PUFFS));
+    const D = this.data;
+    // farthest first, so that the blend goes back to front
+    for (let i = count - 1; i >= 0; i--) {
+      const s = near[i], fade = 1 - NZ_clamp((Math.sqrt(s.d2) - 45) / 25, 0, 1);
+      for (let k = 0; k < AM_PUFFS; k++) {
+        const age = (time * 0.26 + k / AM_PUFFS + s.ph) % 1;
+        const x = s.x + age * age * 1.5 + Math.sin(time * 0.7 + k * 2.1 + s.ph * 9) * 0.16 * age;
+        const y = s.y + age * 2.5 + age * age * 0.8;
+        const z = s.z + age * age * 0.45 + Math.cos(time * 0.55 + k * 1.7 + s.ph * 5) * 0.16 * age;
+        let r = 0.085 + fog[0] * 0.8 + s.lr * 0.26, g = 0.092 + fog[1] * 0.8 + s.lg * 0.26, b = 0.108 + fog[2] * 0.8 + s.lb * 0.26;
+        // headlights and searchlights shine through it
+        for (let j = 0; j < spots.length && j < 10; j++) {
+          const L = spots[j], lx = x - L.x, ly = y - L.y, lz = z - L.z, d = Math.sqrt(lx * lx + ly * ly + lz * lz);
+          if (d >= L.range || d < 0.01) continue;
+          const c = (lx * L.dx + ly * L.dy + lz * L.dz) / d, edge = L.edge === undefined ? 0.84 : L.edge;
+          if (c <= edge - (1 - edge)) continue;
+          const f = 1 - d / L.range, w = f * f * NZ_clamp((c - edge + (1 - edge)) / (2 * (1 - edge)), 0, 1) * 0.30;
+          r += L.r * w; g += L.g * w; b += L.b * w;
+        }
+        const q = this.n++ * 10;
+        D[q] = x; D[q + 1] = y; D[q + 2] = z; D[q + 3] = 0.22 + age * 1.15;
+        D[q + 4] = r; D[q + 5] = g; D[q + 6] = b;
+        D[q + 7] = 0.85 * Math.sin(Math.PI * Math.min(1, age * 1.12)) * (1 - age * 0.45) * fade;
+        D[q + 8] = s.ph + k * 0.137; D[q + 9] = k * 2.4 + age * 0.9;
+      }
+    }
+  }
+
+  // drawn into the lit scene, with blending on; leaves it additive again
+  draw(cam, depth, noise) {
+    if (!this.n) return;
+    const gl = this.r.gl, p = this.prog;
+    gl.useProgram(p.id);
+    gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
+    gl.uniform3f(p.u('uRight'), cam.rx, cam.ry, cam.rz);
+    gl.uniform3f(p.u('uUp'), cam.ux, cam.uy, cam.uz);
+    gl.uniform2f(p.u('uNF'), cam.near, cam.far);
+    this.r.tex(p, 'uDepth', 0, depth); this.r.tex(p, 'uNoiseA', 1, noise);
+    gl.bindVertexArray(this.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data, 0, this.n * 10);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.n);
+    gl.blendFunc(gl.ONE, gl.ONE);
+  }
+}
+
+// ── the police helicopter ────────────────────────────────────────────────
+class VxHeli {
+  constructor() {
+    this.x = null; this.y = 0; this.z = 0; this.yaw = 0; this.t = null;
+    this.aim = [0, 0, 0];
+    this.alt = 0;
+    this.col = { kind: 0, top: 0, b: null };
+    this.hull = { t: DT.HELI, x: 0, y: 0, z: 0, yaw: 0, tint: [28, 40, 70], lamp: [0.34, 0.25, 0.17], sky: 1, moon: 1, ph: 0 };
+    this.rotor = { t: DT.ROTOR, x: 0, y: 0, z: 0, yaw: 0, tint: [28, 40, 70], lamp: [0.34, 0.25, 0.17], sky: 1, moon: 1, ph: 0 };
+  }
+
+  // circle what the camera follows, clear of the roofs
+  update(time, focus, world) {
+    let dt = this.t === null ? 0 : time - this.t;
+    this.t = time;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.1) dt = 0.1;
+    const a = time * 0.13;
+    const tx = focus.x + Math.cos(a) * 24, tz = focus.z + Math.sin(a) * 24;
+    // the highest roof under it and just ahead of it
+    let top = WG_GY + 25;
+    for (let k = 0; k <= 3; k++) {
+      const x = focus.x + Math.cos(a + k * 0.14) * 24, z = focus.z + Math.sin(a + k * 0.14) * 24;
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+        const t = WG_colInfo(Math.floor(x + i * 4), Math.floor(z + j * 4), this.col).top;
+        if (t > top) top = t;
+      }
+    }
+    const ty = top + 9;
+    // it flies there, unless it is so far behind that it must have gone elsewhere
+    if (this.x === null || Math.hypot(tx - this.x, tz - this.z) > 140) { this.x = tx; this.z = tz; this.alt = ty; }
+    const px = this.x, pz = this.z, k = 1 - Math.exp(-dt * 0.8);
+    this.x += (tx - this.x) * k; this.z += (tz - this.z) * k;
+    this.alt += (ty - this.alt) * (1 - Math.exp(-dt * 0.45));
+    this.y = this.alt + Math.sin(time * 0.9) * 0.6;
+    const vx = this.x - px, vz = this.z - pz;
+    if (vx * vx + vz * vz > 1e-6) this.yaw = Math.atan2(vx, vz);
+    // the light hunts about the street below
+    this.aim[0] = focus.x + Math.sin(time * 0.43) * 9 + Math.sin(time * 0.17) * 7;
+    this.aim[1] = WG_GY + 1;
+    this.aim[2] = focus.z + Math.cos(time * 0.31) * 9 + Math.cos(time * 0.23) * 6;
+  }
+
+  // the model, the searchlight and the running lamps, added to the frame's lists
+  emit(moving, spots, glows, beams) {
+    if (this.x === null) return;
+    const s = Math.sin(this.yaw), c = Math.cos(this.yaw);
+    const H = this.hull, R = this.rotor;
+    H.x = R.x = this.x; H.z = R.z = this.z; H.y = this.y; R.y = this.y + 9 * DM_VS;
+    H.yaw = this.yaw; R.yaw = (this.t || 0) * 23;
+    moving.push(H, R);
+    const lx = this.x + s * 1.75, ly = this.y - 0.8, lz = this.z + c * 1.75;       // the lamp under the nose
+    let dx = this.aim[0] - lx, dy = this.aim[1] - ly, dz = this.aim[2] - lz;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    dx /= len; dy /= len; dz /= len;
+    // first in the list: the lighting pass takes only so many
+    spots.unshift({ x: lx, y: ly, z: lz, dx: dx, dy: dy, dz: dz, r: 13, g: 14.5, b: 17, range: len * 1.75, edge: 0.992, glow: 0, d2: -1 });
+    beams.push({ p0: [lx, ly, lz], p1: [this.aim[0], this.aim[1] - 0.5, this.aim[2]], tint: [0.11, 0.14, 0.20], w: 0.22, w1: len * 0.105 });
+    const t = this.t || 0;
+    glows.push([lx, ly, lz, 2.6, 0.8, 0.86, 1.0, 2.4]);
+    glows.push([this.x - c * 0.95, this.y + 0.2, this.z + s * 0.95, 0.9, 1.0, 0.1, 0.08, 1.2]);      // port
+    glows.push([this.x + c * 0.95, this.y + 0.2, this.z - s * 0.95, 0.9, 0.1, 1.0, 0.3, 1.2]);       // starboard
+    if (t % 1.3 < 0.12) glows.push([this.x - s * 4, this.y + 1.4, this.z - c * 4, 2.8, 1.0, 1.0, 1.0, 2.6]);   // the strobe on the tail
+  }
+}
+
+
 // ═══ RENDER ═══
 // ═══════════════════════════════════════════════════════════════════════
 //  RENDER — the camera, the frame, and everything between the voxels and the screen.
@@ -7930,6 +8235,7 @@ class VxRenderer {
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
     this.detail = new VxDetail(gl);
+    this.steam = new VxSteam(this);
     // headlights and searchlights, filled by the game, nearest first
     this.spots = [];
     this.spotP = new Float32Array(40); this.spotD = new Float32Array(40); this.spotC = new Float32Array(40);
@@ -8024,7 +8330,7 @@ class VxRenderer {
     this.rain = true;
     this.beam = { on: true, p0: [0, 0, 0], p1: [0, 0, 0] };
     this.P = VxRenderer.defaults();
-    this.Q = { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
+    this.Q = { props: 120, steam: 176, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
     this.stats = { lights: 0, vol: 0, shadowDraws: 0 };
     this.lastCam = null;
     // GPU time per frame, where the browser will tell us (it is what the quality
@@ -8058,7 +8364,7 @@ class VxRenderer {
       skyTint: [0.60, 0.70, 0.90], skyI: 2.1, blockI: 1.0,
       fog: [0.082, 0.082, 0.092], fogD: 0.017, fogK: 0.045, fogB: 0.0010, fogBase: 22, fogFar: 4.6, mblur: 0.5,
       horizon: [0.046, 0.058, 0.076], zenith: [0.005, 0.009, 0.019],
-      cloudH: 175, storm: 0, flash: 0,
+      cloudH: 175, storm: 0, flash: 0, boltX: 0, boltZ: -1, boltSeed: 1,
       bevel: 0.6, wet: 1.0, spec: 0.55, vol: 0.16, rainLit: 0.55,
       exposure: 2.9, autoExp: 1, expKey: 0.060, bloom: 0.50, streak: 0.5, ca: 0.0011, sharp: 0.45,
       bloomThr: 0.95, bloomKnee: 0.55,
@@ -8198,6 +8504,7 @@ class VxRenderer {
     gl.uniform1f(p.u('uCloudH'), P.cloudH);
     gl.uniform1f(p.u('uStorm'), P.storm);
     gl.uniform1f(p.u('uBolt'), P.flash);
+    gl.uniform3f(p.u('uBoltD'), P.boltX, P.boltZ, P.boltSeed);
     gl.uniform3f(p.u('uFog'), P.fog[0], P.fog[1], P.fog[2]);
     gl.uniform1f(p.u('uFogD'), P.fogD);
     gl.uniform1f(p.u('uFogK'), P.fogK);
@@ -8548,6 +8855,7 @@ class VxRenderer {
 
     // ── light in the air, beams ──
     gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    this.steam.draw(cam, G.depth, this.noiseA);
     if (nVol > 0 && Q.vol > 0 && P.vol > 0) {
       p = this.variant('vol');
       gl.useProgram(p.id);
@@ -8706,10 +9014,10 @@ class VxRenderer {
       gl.disable(gl.BLEND);
     }
     gl.bindVertexArray(null);
-    this.post2(scene);
+    this.post2(scene, cam);
   }
 
-  post2(S) {
+  post2(S, cam) {
     const gl = this.gl, P = this.P, Q = this.Q, B = this.bloom;
     gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.disable(gl.BLEND);
 
@@ -8780,6 +9088,10 @@ class VxRenderer {
     gl.uniform3f(p.u('uGain'), P.gain[0], P.gain[1], P.gain[2]);
     gl.uniform1f(p.u('uFade'), P.fade);
     gl.uniform4f(p.u('uHurt'), P.hurt[0], P.hurt[1], P.hurt[2], P.hurt[3]);
+    // drops on the lens: more of them when it looks up into the rain
+    gl.uniform1f(p.u('uDrops'), this.rain && Q.drops !== 0 ? Math.min(1, P.rainAlpha) * (0.35 + 0.65 * NZ_clamp(cam.fy * 1.7, 0, 1)) : 0);
+    gl.uniform1f(p.u('uTime'), this.time);
+    gl.uniform1f(p.u('uAspect'), this.w / this.h);
     this.fullscreen();
 
     // sharpen (or FXAA), grain and dither onto the screen
@@ -12647,6 +12959,10 @@ function AU_update(dt) {
   if (AU.thunderT <= 0) {
     AU.thunderT = 24 + Math.random() * 36;
     AU.flashT = 0; AU.rumble = 0.7 + Math.random() * 1.6;
+    // the stroke falls somewhere ahead of the camera, so that it is usually seen
+    const c = VX.cam, az = Math.atan2(c.fz, c.fx) + (Math.random() * 2 - 1) * 0.8;
+    const P = VX.rend.P;
+    P.boltX = Math.cos(az); P.boltZ = Math.sin(az); P.boltSeed = 1 + Math.random() * 90;
   }
   if (AU.flashT >= 0) {
     AU.flashT += dt;
@@ -13077,11 +13393,11 @@ var VX_STEP = 1 / 120;
 // there is room. The player can also pin a rung from the pause screen; ULTRA is
 // only ever chosen by hand. Nothing here changes how the game plays.
 var VX_Q = [
-  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { props: 0, taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { props: 44, taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { props: 80, taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
-  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
-  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { props: 150, taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
+  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { steam: 0, drops: 0, props: 0, taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { steam: 64, props: 44, taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { steam: 128, props: 80, taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
+  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { steam: 176, props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
+  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { steam: 224, props: 150, taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
 ];
 var VX_GFX_KEY = 'gotham-voxel-gfx';
 function VX_setQuality(q) {
@@ -13203,6 +13519,7 @@ function VX_boot() {
   GS.tcam.yaw = Math.PI - sp.a; GS.tcam.pitch = -0.22; GS.tcam.snap(GS.player);
   GS.player.b.vy = 0;
   VX.traffic = new VxTraffic();
+  VX.heli = new VxHeli();
   VX.tf = { cars: [], spots: [], glows: [] };
   VX.rend.extraGlow = function (out, n) {
     n = GS.fx.appendGlows(out, n);
@@ -13546,8 +13863,9 @@ function VX_caps() {
   }
 }
 
-// the avenues' cars: move them with the game clock and hand them to the renderer
-function VX_traffic() {
+// What moves in the city: the avenues' cars, the helicopter overhead and the steam.
+// They run on the game clock and are handed to the renderer each frame.
+function VX_ambience() {
   const tf = VX.traffic, pl = GS.player;
   if (!tf) return;
   if (VX.state !== 'pause' && VX.state !== 'map') {
@@ -13555,16 +13873,19 @@ function VX_traffic() {
     for (const e of GS.enemies) if (!e.dead) obs.push(e.b);
     if (GS.boss && GS.boss.b) obs.push(GS.boss.b);
     tf.update(VX.time, VX.cam, obs, GS.world);
+    VX.heli.update(VX.time, VX.freeCam ? VX.cam : pl.b, GS.world);
   }
   tf.emit(VX.cam, GS.world, VX.tf);
-  VX.rend.detail.moving = VX.tf.cars;
-  VX.rend.spots = VX.tf.spots;
+  const moving = VX.tf.cars.slice(), spots = VX.tf.spots.slice(), beams = WD_beams();
+  VX.heli.emit(moving, spots, VX.tf.glows, beams);
+  VX.rend.detail.moving = moving; VX.rend.spots = spots; VX.rend.beams = beams;
+  VX.rend.steam.update(GS.world, VX.cam, VX.time, spots, VX.rend.P.fog);
 }
 
 function VX_draw() {
   VX_caps();
-  VX_traffic();
-  VX.rend.beams = WD_beams(); VX.rend.emblem = GS.emblem || null;
+  VX_ambience();
+  VX.rend.emblem = GS.emblem || null;
   VX.rend.render(VX.cam, VX.world, VX.far, VX_extra);
   if (VX.hideHud) VX.hudCtx.clearRect(0, 0, VX.hud.width, VX.hud.height); else UI_draw(VX.hudCtx, VX.hud.width, VX.hud.height);
 }

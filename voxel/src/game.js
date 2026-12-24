@@ -41,11 +41,11 @@ var VX_STEP = 1 / 120;
 // there is room. The player can also pin a rung from the pause screen; ULTRA is
 // only ever chosen by hand. Nothing here changes how the game plays.
 var VX_Q = [
-  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { props: 0, taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { props: 44, taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { props: 80, taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
-  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
-  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { props: 150, taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
+  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { steam: 0, drops: 0, props: 0, taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { steam: 64, props: 44, taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { steam: 128, props: 80, taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
+  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { steam: 176, props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
+  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { steam: 224, props: 150, taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
 ];
 var VX_GFX_KEY = 'gotham-voxel-gfx';
 function VX_setQuality(q) {
@@ -167,6 +167,7 @@ function VX_boot() {
   GS.tcam.yaw = Math.PI - sp.a; GS.tcam.pitch = -0.22; GS.tcam.snap(GS.player);
   GS.player.b.vy = 0;
   VX.traffic = new VxTraffic();
+  VX.heli = new VxHeli();
   VX.tf = { cars: [], spots: [], glows: [] };
   VX.rend.extraGlow = function (out, n) {
     n = GS.fx.appendGlows(out, n);
@@ -510,8 +511,9 @@ function VX_caps() {
   }
 }
 
-// the avenues' cars: move them with the game clock and hand them to the renderer
-function VX_traffic() {
+// What moves in the city: the avenues' cars, the helicopter overhead and the steam.
+// They run on the game clock and are handed to the renderer each frame.
+function VX_ambience() {
   const tf = VX.traffic, pl = GS.player;
   if (!tf) return;
   if (VX.state !== 'pause' && VX.state !== 'map') {
@@ -519,16 +521,19 @@ function VX_traffic() {
     for (const e of GS.enemies) if (!e.dead) obs.push(e.b);
     if (GS.boss && GS.boss.b) obs.push(GS.boss.b);
     tf.update(VX.time, VX.cam, obs, GS.world);
+    VX.heli.update(VX.time, VX.freeCam ? VX.cam : pl.b, GS.world);
   }
   tf.emit(VX.cam, GS.world, VX.tf);
-  VX.rend.detail.moving = VX.tf.cars;
-  VX.rend.spots = VX.tf.spots;
+  const moving = VX.tf.cars.slice(), spots = VX.tf.spots.slice(), beams = WD_beams();
+  VX.heli.emit(moving, spots, VX.tf.glows, beams);
+  VX.rend.detail.moving = moving; VX.rend.spots = spots; VX.rend.beams = beams;
+  VX.rend.steam.update(GS.world, VX.cam, VX.time, spots, VX.rend.P.fog);
 }
 
 function VX_draw() {
   VX_caps();
-  VX_traffic();
-  VX.rend.beams = WD_beams(); VX.rend.emblem = GS.emblem || null;
+  VX_ambience();
+  VX.rend.emblem = GS.emblem || null;
   VX.rend.render(VX.cam, VX.world, VX.far, VX_extra);
   if (VX.hideHud) VX.hudCtx.clearRect(0, 0, VX.hud.width, VX.hud.height); else UI_draw(VX.hudCtx, VX.hud.width, VX.hud.height);
 }

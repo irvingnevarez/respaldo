@@ -857,7 +857,8 @@ void main() {
     if (d >= R) continue;
     vec3 Ld = Lv / max(d, 1e-3);
     float c = dot(-Ld, uSpotD[i].xyz), edge = uSpotD[i].w;
-    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.82 + smoothstep(edge - 0.35, 0.98, c) * 0.18;
+    // a hot centre and a spill around it, both as wide as the lamp's own cone
+    float cone = smoothstep(edge, edge + (1.0 - edge) * 0.55, c) * 0.84 + smoothstep(edge - (1.0 - edge) * 2.2, edge + (1.0 - edge) * 0.9, c) * 0.16;
     if (cone <= 0.001) continue;
     float f = 1.0 - d / R;
     vec3 C = uSpotC[i].rgb * (f * f * cone);
