@@ -36,6 +36,8 @@ en cualquier worker y en cualquier orden, y los vecinos coinciden en las costura
 | `worldgen`, `landmarks` | La ciudad: cuadrícula de calles, distritos, edificios analíticos, y los lugares diseñados (torre de la comisaría con la Batseñal, puente colgante, arenas, balizas, noria, grúas, fundición) |
 | `bake`, `jobs`, `world` | Malla de cada chunk con **luz horneada por vértice** (visibilidad del cielo y de la luna por separado, farolas, escaparates y neones trazados contra vóxeles reales, oclusión ambiental) en un Web Worker; si no hay workers, en el hilo principal a trozos. También el mapa de refugio de la lluvia |
 | `far` | Horizonte lejano de baja resolución, para que el borde del mundo nunca se vea |
+| `detail`, `detmodels`, `detdraw` | El detalle más fino que un bloque: dónde va cada pieza (regla determinista, en los workers), sus modelos de vóxeles y el dibujado instanciado |
+| `traffic`, `ambience` | Los coches de las avenidas; el vapor y el helicóptero |
 | `render`, `shaders`, `sh_light`, `sh_fx`, `sh_post`, `tex` | El motor gráfico diferido (ver **Gráficos**, abajo) |
 | `phys`, `player`, `anim` | Colisión AABB contra vóxeles con escalón; planeo, garfio, combos; esqueleto humanoide con capa de resortes |
 | `models`, `fx` | Personajes de vóxeles con AO horneado; partículas y proyectiles |
@@ -51,6 +53,16 @@ visible.
 - **Materiales procedurales** por tipo de bloque, sin una sola imagen: baldosas y juntas, ladrillo y
   mortero, grano, grietas, óxido, chapa ondulada, pintura desgastada. Salen de dos texturas de ruido
   de 256 px que se calculan al arrancar.
+- **Calle con detalle**: coches aparcados, farolas, semáforos que cambian, bocas de incendio,
+  papeleras, buzones, tapas de alcantarilla, cables, escaleras de incendio, aires acondicionados,
+  tuberías, toldos, cornisas y lo que hay en las azoteas. Son modelos de vóxeles de un octavo de
+  bloque, dibujados por instancias, con su luz horneada y sus sombras. La colisión sigue siendo de
+  bloques invisibles.
+- **Tráfico**: una avenida de cada dos tiene dos carriles con coches que guardan la distancia y
+  frenan si alguien se cruza. Sus faros son focos de verdad (brillo sobre el asfalto mojado y conos
+  en la lluvia), con pilotos rojos y sirenas en los de policía.
+- **Fachadas con fondo**: las ventanas están rehundidas y enseñan alféizar, jambas y dintel; los
+  muros tienen repisas con churretes y la sombra de cada forjado.
 - **Lluvia de verdad**: el suelo expuesto tiene una película de agua y charcos con ondas; bajo un
   techo o el puente está seco (mapa de refugio por columna). Las gotas se iluminan al cruzar la luz
   de una farola y salpican donde caen.
@@ -71,16 +83,20 @@ visible.
   dispersada por la niebla, cortada por la profundidad de la escena. La ciudad lejana también brilla.
   La niebla se aclara donde la alcanza la luna y se oscurece a la sombra de las torres.
 - **Cielo**: dos capas de nubes iluminadas por la luna desde arriba y por la ciudad desde abajo,
-  relámpagos dentro de la nube, horizonte fundido con la bruma.
+  relámpagos dentro de la nube y rayos que bajan hasta el horizonte, fundido con la bruma.
+- **Vida en el aire**: un helicóptero que ronda los tejados y barre las calles con su reflector, y
+  vapor que sale de algunas alcantarillas y respiraderos, iluminado por las farolas y los faros.
 - **Personajes**: sombra suave de cápsula hacia la luz que más les da, oclusión bajo los pies, luz
   de borde.
 - **Posprocesado**: antialiasing temporal, desenfoque de movimiento de cámara (los personajes que
   sigue quedan nítidos), bloom sin umbral en pirámide, destello anamórfico, adaptación del ojo,
-  curva ACES, aberración cromática leve, nitidez y grano. Un corte de cámara (viaje rápido,
+  curva ACES, etalonaje de sombras frías y luces cálidas, gotas de lluvia sobre la lente, aberración
+  cromática leve, nitidez y grano. Un corte de cámara (viaje rápido,
   reaparición, cambio de plano) reinicia el historial en vez de arrastrar la imagen anterior.
 
 Cinco niveles de calidad (MÍNIMA, BAJA, MEDIA, ALTA, ULTRA); las sombras en tiempo real, la SSAO y
-el desenfoque de movimiento empiezan en MEDIA. Por defecto el juego elige y ajusta
+el desenfoque de movimiento empiezan en MEDIA, y el alcance del detalle y la cantidad de vapor crecen
+con cada nivel. Por defecto el juego elige y ajusta
 solo según el rendimiento real (con el tiempo de GPU cuando el navegador lo da); **G** o un clic en
 el pie de la pausa lo fija a mano, y ULTRA solo se elige a mano. Sin texturas de coma flotante el
 motor sigue funcionando en 8 bits, y si un controlador no compila el shader completo va quitando

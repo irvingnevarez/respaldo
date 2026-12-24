@@ -111,15 +111,6 @@ class VxRenderer {
     this.spots = [];
     this.spotP = new Float32Array(40); this.spotD = new Float32Array(40); this.spotC = new Float32Array(40);
     this.coneData = new Float32Array(8 * 16); this.coneDirs = new Float32Array(4 * 16);
-    this.coneVbo = gl.createBuffer(); this.coneVao = gl.createVertexArray();
-    gl.bindVertexArray(this.coneVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, this.coneData.byteLength, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
-    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
-    gl.bindVertexArray(null);
     this.variants = {};          // programs compiled per quality setting, on first use
     this.emptyVao = gl.createVertexArray();
 
@@ -133,6 +124,16 @@ class VxRenderer {
 
     this.glowData = new Float32Array(8 * RD_MAXV);
     this.glowVbo = gl.createBuffer();
+    // cones of light in the air: the same quad, one instance per lamp
+    this.coneVbo = gl.createBuffer(); this.coneVao = gl.createVertexArray();
+    gl.bindVertexArray(this.coneVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.coneVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.coneData.byteLength, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 0); gl.vertexAttribDivisor(1, 1);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 32, 16); gl.vertexAttribDivisor(2, 1);
+    gl.bindVertexArray(null);
     this.glowVao = gl.createVertexArray();
     gl.bindVertexArray(this.glowVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadVbo);
