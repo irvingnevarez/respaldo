@@ -4,7 +4,7 @@
 // the same objects the renderer reads. Deterministic for a given seed of Math.random.
 //   const { make } = require('./sim');  const S = make();  S.step(60);
 const { load } = require('./litew');
-const NAMES = ['math', 'noise', 'blocks', 'worldgen', 'landmarks', 'bake', 'jobs', 'shaders', 'world', 'phys', 'models', 'anim', 'fx', 'enemies', 'player', 'bosses', 'props', 'input'];
+const NAMES = ['math', 'noise', 'blocks', 'worldgen', 'landmarks', 'detail', 'bake', 'jobs', 'shaders', 'world', 'phys', 'models', 'anim', 'fx', 'enemies', 'player', 'bosses', 'props', 'input'];
 const STUB = `
 var VX = { state: 'play', time: 0, fadeTo: 0, fadeSpeed: 1, fade: 0 };
 function VX_setState(s) { VX.state = s; }

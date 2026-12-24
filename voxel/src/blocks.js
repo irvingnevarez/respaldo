@@ -144,7 +144,11 @@ var BK_FLAGS = new Uint8Array(256);
   def('BLADE_RED', 255, 48, 48, 0, 2.0);
   def('BLADE_WHITE', 235, 240, 255, 0, 2.0);
   def('BILLBOARD', 255, 255, 255, 0, 1.2);
+  // invisible but solid: where a detail model (a car, a lamp post) must stop a body
+  def('PROXY', 0, 0, 0, 0);
 })();
+
+BK_OPAQUE[BK.PROXY] = 0;          // solid to bodies, but it neither hides faces nor shades
 
 // Convenience predicates for the mesher.
 function BK_isSolid(id) { return BK_SOLID[id] === 1; }

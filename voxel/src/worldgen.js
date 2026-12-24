@@ -491,34 +491,13 @@ function WG_lampAt(x, z) {
   return null;
 }
 
-// Parked cars: a 4x2x2 shape in the kerbside lanes, placed by hash. Returns the
-// block at (x, dy, z) or 0.
-var WG_CARCOL = [];
-(function () { WG_CARCOL = [BK.CAR_RED, BK.CAR_BLUE, BK.CAR_WHITE, BK.CAR_BLACK, BK.CAR_YELLOW, BK.CAR_BLACK, BK.CAR_WHITE]; })();
+// The blocks under a parked car. The car itself is a detail model (see detail.js);
+// these only stop bodies: a full layer four long, and the cabin's two above it.
 function WG_carBlock(x, dy, z) {
   if (dy > 1) return 0;
-  const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
-  let along, lane, strip;
-  if (ux < WG_ST && uz >= WG_ST) {                    // street along z
-    if (!((ux >= 2 && ux <= 3) || (ux >= 6 && ux <= 7))) return 0;
-    lane = ux <= 3 ? 0 : 1; strip = Math.floor(x / WG_PITCH) * 2 + lane; along = z;
-  } else if (uz < WG_ST && ux >= WG_ST) {             // street along x
-    if (!((uz >= 2 && uz <= 3) || (uz >= 6 && uz <= 7))) return 0;
-    lane = uz <= 3 ? 0 : 1; strip = Math.floor(z / WG_PITCH) * 2 + lane + 1000; along = x;
-  } else return 0;
-  const slot = Math.floor(along / 10), la = NZ_mod(along, 10);
-  const h = NZ_hash(slot, strip, 77);
-  if ((h & 255) / 255 > 0.38) return 0;
-  const off = (h >>> 8) % 5;
-  // The whole car must sit clear of the crossings. Deciding that per column would
-  // slice a car in half at the edge of the exclusion zone, so decide it per car.
-  const m0 = NZ_mod(slot * 10 + off, WG_PITCH);
-  if (m0 < WG_ST + 2 || m0 + 3 > WG_PITCH - 4) return 0;
-  const i = la - off;
-  if (i < 0 || i > 3) return 0;
-  const col = WG_CARCOL[(h >>> 16) % WG_CARCOL.length];
-  if (dy === 0) return i === 0 ? BK.HEADLIGHT : (i === 3 ? BK.TAILLIGHT : col);
-  return (i === 1 || i === 2) ? BK.GLASS : 0;
+  const car = WG_carFor(x, z);
+  if (!car) return 0;
+  return (dy === 0 || car.i === 1 || car.i === 2) ? BK.PROXY : 0;
 }
 
 // ── filling a chunk ───────────────────────────────────────────────────────
@@ -640,9 +619,10 @@ function WG_genChunk(cx, cz) {
         const lamp = WG_lampAt(x, z);
         if (lamp) {
           const y0 = WG_GY + 2;
-          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.LAMP_POLE; t = y0 + 7; }
-          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.LAMP_POLE; t = y0 + 7; }
-          else { vox[col + y0 + 6] = BK.LAMP_LIGHT; vox[col + y0 + 7] = BK.LAMP_POLE; t = y0 + 8; }
+          // the lamp post is a detail model; these blocks only stop bodies where it stands
+          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.PROXY; t = y0 + 7; }
+          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.PROXY; t = y0 + 7; }
+          else { vox[col + y0 + 6] = BK.PROXY; vox[col + y0 + 7] = BK.PROXY; t = y0 + 8; }
         } else if (kd === WG_K.ROAD) {
           for (let dy = 0; dy < 2; dy++) {
             const cb = WG_carBlock(x, dy, z);

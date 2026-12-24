@@ -1,4 +1,4 @@
-const P = require('./loadcore')(['noise', 'blocks', 'worldgen', 'bake', 'jobs'],
+const P = require('./loadcore')(['noise', 'blocks', 'worldgen', 'landmarks', 'detail', 'bake', 'jobs'],
   'gen:WG_genChunk,mass:WG_massChunk,col:WG_colInfo,land:WG_isLand,getGen:JB_getGen,bake:BX_bake,env:JB_env,noise:NZ_fbm2,emit:WG_emitters,bakeNow:JB_bakeNow');
 function time(label, n, f) { f(0); const t0 = performance.now(); for (let i = 0; i < n; i++) f(i); const dt = (performance.now() - t0) / n; console.log(label.padEnd(34) + (dt < 0.1 ? (dt * 1000).toFixed(2) + ' µs' : dt.toFixed(2) + ' ms')); return dt; }
 const o = { kind: 0, top: 0, b: null };

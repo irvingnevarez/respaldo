@@ -443,7 +443,8 @@ void main() {
   vec4 g0 = texelFetch(uG0, px, 0), g1 = texelFetch(uG1, px, 0), g2 = texelFetch(uG2, px, 0), g3 = texelFetch(uG3, px, 0);
   vec3 N0 = normalize(g1.xyz * 2.0 - 1.0);
   int id = int(g1.a * 255.0 + 0.5);
-  bool ent = id >= 254;
+  bool ent = id >= 248;
+  bool det = g3.a > 0.2 && g3.a < 0.3;                 // a detail model: finer than a block
   vec3 alb = pow(g0.rgb, vec3(2.2));
   float emit = g0.a * 4.0;
   float skyV = g2.a, moonV = g3.r;
@@ -466,7 +467,7 @@ void main() {
     int cls = int(l0.r * 255.0 + 0.5);
     rough = l0.g; metal = l0.b;
     float boost = l0.a * 255.0 / 16.0;
-    vec2 tsz = l1.rg * 255.0 / 16.0;
+    vec2 tsz = det ? vec2(0.0) : l1.rg * 255.0 / 16.0;
     float bond = l1.b, groove = l1.a * 0.255;
     float grain = l2.r, tintV = l2.g, wetR = l2.b, kind = l2.a * 255.0;
     vec3 T, B;
@@ -509,7 +510,7 @@ void main() {
       }
       // the voxel's own edge: a hairline, so a wall still reads as blocks
       bool glassy = cls == MC_GLASS || cls == MC_WINDOW || cls == MC_SIGN;
-      if (uBevel > 0.0 && !glassy && cls != MC_ASPHALT && cls != MC_PAINT && cls != MC_LAVA && !(tsz.x == 1.0 && tsz.y == 1.0)) {
+      if (uBevel > 0.0 && !det && !glassy && cls != MC_ASPHALT && cls != MC_PAINT && cls != MC_LAVA && !(tsz.x == 1.0 && tsz.y == 1.0)) {
         vec2 f = fract(uv), e = min(f, 1.0 - f);
         float dj = min(e.x, e.y);
         vec2 jd = e.x < e.y ? vec2(f.x < 0.5 ? -1.0 : 1.0, 0.0) : vec2(0.0, f.y < 0.5 ? -1.0 : 1.0);
@@ -601,7 +602,7 @@ void main() {
         N = N0; cavity = 1.0;
         // rain running down the pane
         if (!upF) rough = clamp(rough + 0.10 * uWet * smoothstep(0.55, 0.8, noiseA(vec2(uv.x * 2.2, uv.y * 0.18 + uTime * 0.05), 3.0, fw).r), 0.03, 1.0);
-      } else if (cls == MC_SIGN) {
+      } else if (cls == MC_SIGN && !det) {
         emitCol = signFace(wp, N0, uv, fw, alb, kind, g3.g * 255.0) * emit * boost;
         alb = vec3(0.012); N = N0; rough = 0.25; cavity = 1.0;
       }
@@ -609,7 +610,10 @@ void main() {
       if (cls == MC_GLASS) { alb *= 0.55; f0 = 0.05; N = N0; }
       else if (cls == MC_WINDOW || cls == MC_SIGN) { emitCol = alb * emit * boost * 0.7; alb = vec3(0.012); N = N0; }
 #endif
-      if (cls == MC_EMISSIVE) {
+      if (det && (cls == MC_EMISSIVE || cls == MC_NEON || cls == MC_SIGN)) {
+        emitCol = alb * emit * boost * 0.55;          // a small lamp of its own: no lens pattern
+        alb *= 0.2; rough = 0.25; N = N0;
+      } else if (cls == MC_EMISSIVE) {
         // a lens: ribbed glass with a hot middle, not a flat white square
         vec2 f = abs(fract(uv) - 0.5);
         float m = max(f.x, f.y);
@@ -638,7 +642,11 @@ void main() {
         exposed = smoothstep(top - 1.7, top - 0.5, wp.y + 0.01);
       }
       float poro = clamp(rough * 1.25 - metal - 0.1, 0.0, 1.0);
-      if (upF) {
+      if (upF && det) {
+        wet = uWet * exposed * (0.55 + 0.45 * wetR) * 0.5;
+        alb *= mix(1.0, 0.78, wet * poro);
+        rough = mix(rough, max(rough * 0.6, 0.12), wet);
+      } else if (upF) {
         wet = uWet * exposed * (0.55 + 0.45 * wetR);
         float pn = noiseA(uv + 19.0, 41.0, fw).a * 0.68 + nc.r * 0.34;
         float p2 = max(smoothstep(0.545, 0.60, pn), joint * 0.7) * wetR * exposed * uWet;
@@ -724,7 +732,8 @@ void main() {
 
   // lamps: the bake gives the diffuse light and its shadows; the grid gives the
   // lamps themselves, for the detail normal and for the highlights
-  float eFlat = 0.0, ePP = 0.0;
+  float eFlat = 0.0, ePP = 0.0, eAll = 0.0;
+  vec3 ePPc = vec3(0.0);
   vec3 lampS = vec3(0.0);
   float aL = clamp(a + 0.012, 0.0, 1.0);
   if (dist < 235.0) {
@@ -746,6 +755,8 @@ void main() {
           float I = lum(L1.rgb);
           eFlat += I * f * max(dot(N0, Ld), 0.0);
           ePP += I * f * max(dot(N, Ld), 0.0);
+          eAll += I * f;
+          ePPc += L1.rgb * f * max(dot(N, Ld), 0.0);
         }
         float Rs = R * 2.4;
         if (d < Rs) {
@@ -759,7 +770,12 @@ void main() {
   }
   float ratio = eFlat > 0.012 ? clamp(ePP / eFlat, 0.0, 2.2) : 1.0;
   float vis = eFlat > 0.012 ? clamp(lum(lampB) / (eFlat * 0.8), 0.0, 1.0) : (N0.y > 0.5 ? 0.7 : 0.25);
-  light += lampB * ratio * capLamp * mix(1.0, ao2, 0.5);
+  if (ent || det) {
+    // models have faces that the single baked sample cannot tell apart: shade them from
+    // the lamps themselves, with the sample saying how much of their light gets here
+    float reach = eAll > 0.01 ? clamp(lum(lampB) / (eAll * 0.62), 0.0, 1.35) : 0.0;
+    light += mix(lampB * 0.55, ePPc * reach * 1.15, eAll > 0.01 ? 0.78 : 0.0) * capLamp * mix(1.0, ao2, 0.5);
+  } else light += lampB * ratio * capLamp * mix(1.0, ao2, 0.5);
   spec += lampS * vis * capLamp * uSpec;
 
   // lights that move: explosions, muzzle flashes, sparks

@@ -105,6 +105,7 @@ class VxRenderer {
     const X = [L[2] / xl, 0, -L[0] / xl];
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
+    this.detail = new VxDetail(gl);
     this.variants = {};          // programs compiled per quality setting, on first use
     this.emptyVao = gl.createVertexArray();
 
@@ -186,7 +187,7 @@ class VxRenderer {
     this.rain = true;
     this.beam = { on: true, p0: [0, 0, 0], p1: [0, 0, 0] };
     this.P = VxRenderer.defaults();
-    this.Q = { taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
+    this.Q = { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
     this.stats = { lights: 0, vol: 0, shadowDraws: 0 };
     this.lastCam = null;
     // GPU time per frame, where the browser will tell us (it is what the quality
@@ -544,6 +545,13 @@ class VxRenderer {
     gl.useProgram(p.id);
     gl.uniformMatrix4fv(p.u('uVP'), false, cs.vp);
     world.draw(p, sh.planes, cam.x, cam.z, 'o', this.nearDist, true);
+    if (this.detail) {
+      this.detail.gather(world, cam, sh.planes, Math.min(this.Q.props | 0, R + 20), Math.min(this.nearDist, R + 20), false);
+      p = this.detail.shProg;
+      gl.useProgram(p.id);
+      gl.uniformMatrix4fv(p.u('uVP'), false, cs.vp);
+      this.detail.draw();
+    }
     if (far) {
       p = this.prog.shadowFar;
       gl.useProgram(p.id);
@@ -626,6 +634,14 @@ class VxRenderer {
     gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
     world.draw(p, cam.planes, cam.x, cam.z, 'o', this.nearDist);
     world.draw(p, cam.planes, cam.x, cam.z, 'w', this.nearDist);
+    if (this.detail) {
+      this.detail.gather(world, cam, cam.planes, Q.props | 0, this.nearDist, true);
+      p = this.detail.prog;
+      gl.useProgram(p.id);
+      gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
+      gl.uniform1f(p.u('uTime'), this.time);
+      this.detail.draw();
+    }
     if (extra) extra(this, cam);
 
     // ── light ──

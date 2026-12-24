@@ -2,7 +2,7 @@
 //   node demo/bake-bench.js [cx cz] [count]
 const vm = require('vm'), fs = require('fs'), path = require('path');
 const root = path.join(__dirname, '..', 'src');
-const names = ['noise', 'blocks', 'worldgen', 'bake', 'jobs'];
+const names = ['noise', 'blocks', 'worldgen', 'landmarks', 'detail', 'bake', 'jobs'];
 const src = names.map(n => fs.readFileSync(path.join(root, n + '.js'), 'utf8')).join('\n;\n');
 const ctx = { console, Math, Date }; vm.createContext(ctx);
 vm.runInContext(src + ';this.J={bake:JB_bakeNow,gen:JB_getGen,F:BX_FACE,BK:BK};', ctx);

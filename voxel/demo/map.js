@@ -4,7 +4,7 @@
 //   node demo/map.js out.png [step] [x0 z0 x1 z1]
 const vm = require('vm'), fs = require('fs'), path = require('path'), cp = require('child_process');
 const root = path.join(__dirname, '..', 'src');
-const src = ['noise', 'blocks', 'worldgen'].map(n => fs.readFileSync(path.join(root, n + '.js'), 'utf8')).join('\n;\n');
+const src = ['noise', 'blocks', 'worldgen', 'landmarks', 'detail'].map(n => fs.readFileSync(path.join(root, n + '.js'), 'utf8')).join('\n;\n');
 const ctx = { console, Math }; vm.createContext(ctx);
 vm.runInContext(src + ';this.G={colInfo:WG_colInfo,K:WG_K,districtAt:WG_districtAt,isLand:WG_isLand,names:WG_DNAME,channelZ:WG_channelZ};', ctx);
 const G = ctx.G;

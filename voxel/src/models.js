@@ -42,10 +42,12 @@ class VxPartData {
     this.oy = 0;             // a head is authored relative to the neck: added to every y given to at/box/erase
   }
   key(x, y, z) { return (x + 128) + (y + 128) * 256 + (z + 128) * 65536; }
-  at(x, y, z, hex, emit) {
+  // `mat` is a block id whose material the voxel takes (0: the entity default) and
+  // `bl` a blink group (1: takes the instance's tint; 2.. blinking lights)
+  at(x, y, z, hex, emit, mat, bl) {
     const c = MD_hex(hex);
     y += this.oy;
-    this.v.set(this.key(x, y, z), { r: c[0], g: c[1], b: c[2], e: emit || 0, x: x, y: y, z: z });
+    this.v.set(this.key(x, y, z), { r: c[0], g: c[1], b: c[2], e: emit || 0, x: x, y: y, z: z, m: mat || 0, bl: bl || 0 });
     return this;
   }
   // half-open box [x0,x1) x [y0,y1) x [z0,z1)
@@ -85,7 +87,7 @@ class VxPartData {
           const px = c.x + F.b[0] + F.u[0] * a + F.v[0] * b - this.jx;
           const py = c.y + F.b[1] + F.u[1] * a + F.v[1] * b - this.jy;
           const pz = c.z + F.b[2] + F.u[2] * a + F.v[2] * b - this.jz;
-          verts.push(px * vs, py * vs, pz * vs, (cr | (cg << 8) | (cb << 16) | (em << 24)) >>> 0, (f | (ao[q] << 8)) >>> 0);
+          verts.push(px * vs, py * vs, pz * vs, (cr | (cg << 8) | (cb << 16) | (em << 24)) >>> 0, (f | (ao[q] << 8) | (c.m << 16) | (c.bl << 24)) >>> 0);
         }
         // flip the diagonal so AO interpolates along the darker pair
         if (ao[0] + ao[2] < ao[1] + ao[3]) idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);

@@ -144,7 +144,7 @@ class VxWorld {
       this.pending.delete(k);
       const old = this.chunks.get(k);
       if (old) this.freeChunk(old);
-      const c = { cx: m.cx, cz: m.cz, key: k, vox: m.vox, top: m.top, maxY: m.maxY, emitters: m.emitters,
+      const c = { cx: m.cx, cz: m.cz, key: k, vox: m.vox, top: m.top, maxY: m.maxY, emitters: m.emitters, detail: m.detail,
                   o: this.upload(m.opaque), w: this.upload(m.water) };
       this.chunks.set(k, c);
       if (m.rain) {

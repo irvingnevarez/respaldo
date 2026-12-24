@@ -325,7 +325,11 @@ var BK_FLAGS = new Uint8Array(256);
   def('BLADE_RED', 255, 48, 48, 0, 2.0);
   def('BLADE_WHITE', 235, 240, 255, 0, 2.0);
   def('BILLBOARD', 255, 255, 255, 0, 1.2);
+  // invisible but solid: where a detail model (a car, a lamp post) must stop a body
+  def('PROXY', 0, 0, 0, 0);
 })();
+
+BK_OPAQUE[BK.PROXY] = 0;          // solid to bodies, but it neither hides faces nor shades
 
 // Convenience predicates for the mesher.
 function BK_isSolid(id) { return BK_SOLID[id] === 1; }
@@ -825,34 +829,13 @@ function WG_lampAt(x, z) {
   return null;
 }
 
-// Parked cars: a 4x2x2 shape in the kerbside lanes, placed by hash. Returns the
-// block at (x, dy, z) or 0.
-var WG_CARCOL = [];
-(function () { WG_CARCOL = [BK.CAR_RED, BK.CAR_BLUE, BK.CAR_WHITE, BK.CAR_BLACK, BK.CAR_YELLOW, BK.CAR_BLACK, BK.CAR_WHITE]; })();
+// The blocks under a parked car. The car itself is a detail model (see detail.js);
+// these only stop bodies: a full layer four long, and the cabin's two above it.
 function WG_carBlock(x, dy, z) {
   if (dy > 1) return 0;
-  const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
-  let along, lane, strip;
-  if (ux < WG_ST && uz >= WG_ST) {                    // street along z
-    if (!((ux >= 2 && ux <= 3) || (ux >= 6 && ux <= 7))) return 0;
-    lane = ux <= 3 ? 0 : 1; strip = Math.floor(x / WG_PITCH) * 2 + lane; along = z;
-  } else if (uz < WG_ST && ux >= WG_ST) {             // street along x
-    if (!((uz >= 2 && uz <= 3) || (uz >= 6 && uz <= 7))) return 0;
-    lane = uz <= 3 ? 0 : 1; strip = Math.floor(z / WG_PITCH) * 2 + lane + 1000; along = x;
-  } else return 0;
-  const slot = Math.floor(along / 10), la = NZ_mod(along, 10);
-  const h = NZ_hash(slot, strip, 77);
-  if ((h & 255) / 255 > 0.38) return 0;
-  const off = (h >>> 8) % 5;
-  // The whole car must sit clear of the crossings. Deciding that per column would
-  // slice a car in half at the edge of the exclusion zone, so decide it per car.
-  const m0 = NZ_mod(slot * 10 + off, WG_PITCH);
-  if (m0 < WG_ST + 2 || m0 + 3 > WG_PITCH - 4) return 0;
-  const i = la - off;
-  if (i < 0 || i > 3) return 0;
-  const col = WG_CARCOL[(h >>> 16) % WG_CARCOL.length];
-  if (dy === 0) return i === 0 ? BK.HEADLIGHT : (i === 3 ? BK.TAILLIGHT : col);
-  return (i === 1 || i === 2) ? BK.GLASS : 0;
+  const car = WG_carFor(x, z);
+  if (!car) return 0;
+  return (dy === 0 || car.i === 1 || car.i === 2) ? BK.PROXY : 0;
 }
 
 // ── filling a chunk ───────────────────────────────────────────────────────
@@ -974,9 +957,10 @@ function WG_genChunk(cx, cz) {
         const lamp = WG_lampAt(x, z);
         if (lamp) {
           const y0 = WG_GY + 2;
-          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.LAMP_POLE; t = y0 + 7; }
-          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.LAMP_POLE; t = y0 + 7; }
-          else { vox[col + y0 + 6] = BK.LAMP_LIGHT; vox[col + y0 + 7] = BK.LAMP_POLE; t = y0 + 8; }
+          // the lamp post is a detail model; these blocks only stop bodies where it stands
+          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.PROXY; t = y0 + 7; }
+          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.PROXY; t = y0 + 7; }
+          else { vox[col + y0 + 6] = BK.PROXY; vox[col + y0 + 7] = BK.PROXY; t = y0 + 8; }
         } else if (kd === WG_K.ROAD) {
           for (let dy = 0; dy < 2; dy++) {
             const cb = WG_carBlock(x, dy, z);
@@ -1667,6 +1651,234 @@ LM_init();
 var WG_SPAWN = LM.spawn;
 
 
+// detail
+// ═══════════════════════════════════════════════════════════════════════
+//  DETAIL — where the small things go. Shared with the worker.
+//
+//  Cars, lamp posts, fire escapes, air conditioners, drain pipes, awnings,
+//  cornices, cables, traffic lights, manholes and the clutter of a sidewalk are
+//  not voxels of the world: they are finer voxel models, placed by rules that are
+//  pure functions of (x, y, z) like the rest of the city, and drawn instanced.
+//  Where one must still stop a body (a parked car, a lamp pole) the world keeps an
+//  invisible PROXY block in its place.
+//
+//  A record is 28 bytes: position and yaw (4 floats), tint rgb + flags, the lamp
+//  light rgb + sky at that spot, moon visibility + a phase for blinking.
+// ═══════════════════════════════════════════════════════════════════════
+
+var DT = {
+  SEDAN: 0, TAXI: 1, POLICE: 2, SUV: 3, VAN: 4, LAMP: 5, HYDRANT: 6, TRASHCAN: 7, BAGS: 8, MAILBOX: 9,
+  SIGNAL: 10, MANHOLE: 11, ACUNIT: 12, FIREESC: 13, PIPE: 14, AWNING: 15, CORNICE: 16, WIRE: 17,
+  ROOFVENT: 18, ROOFAC: 19, DISH: 20, ROOFPIPES: 21, HELI: 22, ROTOR: 23, COUNT: 24,
+};
+var DT_BYTES = 28;
+
+// wall faces, in the order the facade generator numbers them: -x, +x, -z, +z
+var DT_NX = [-1, 1, 0, 0], DT_NZ = [0, 0, -1, 1];
+var DT_YAW = [-Math.PI / 2, Math.PI / 2, Math.PI, 0];      // model front (+z) turned to the face's normal
+
+// The car parked over column (x, z), or null: {a0: first along-coordinate, lane, axis, h}
+function WG_carFor(x, z) {
+  const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
+  let along, lane, strip, axis;
+  if (ux < WG_ST && uz >= WG_ST) {                    // street along z
+    if (!((ux >= 2 && ux <= 3) || (ux >= 6 && ux <= 7))) return null;
+    const s = Math.floor(x / WG_PITCH);
+    if (WG_isAvenue(s)) return null;                  // avenues carry moving traffic instead
+    lane = ux <= 3 ? 0 : 1; strip = s * 2 + lane; along = z; axis = 1;
+  } else if (uz < WG_ST && ux >= WG_ST) {             // street along x
+    if (!((uz >= 2 && uz <= 3) || (uz >= 6 && uz <= 7))) return null;
+    lane = uz <= 3 ? 0 : 1; strip = Math.floor(z / WG_PITCH) * 2 + lane + 1000; along = x; axis = 0;
+  } else return null;
+  const slot = Math.floor(along / 10), la = NZ_mod(along, 10);
+  const h = NZ_hash(slot, strip, 77);
+  if ((h & 255) / 255 > 0.38) return null;
+  const off = (h >>> 8) % 5;
+  // The whole car must sit clear of the crossings. Deciding that per column would
+  // slice a car in half at the edge of the exclusion zone, so decide it per car.
+  const m0 = NZ_mod(slot * 10 + off, WG_PITCH);
+  if (m0 < WG_ST + 2 || m0 + 3 > WG_PITCH - 4) return null;
+  const i = la - off;
+  if (i < 0 || i > 3) return null;
+  return { a0: slot * 10 + off, i: i, lane: lane, axis: axis, h: h };
+}
+
+// Every other north-south street is an avenue: traffic flows on it.
+function WG_isAvenue(s) { return NZ_mod(s, 2) === 0; }
+
+// body colours, sRGB
+var DT_PAINT = [[118, 20, 24], [28, 48, 100], [168, 170, 178], [20, 22, 26], [18, 20, 24], [92, 96, 104], [20, 56, 40], [150, 154, 162]];
+
+// Which car model a hash picks.
+function DT_carType(h) {
+  const k = (h >>> 20) & 31;
+  return k < 15 ? DT.SEDAN : k < 21 ? DT.SUV : k < 24 ? DT.VAN : k < 28 ? DT.TAXI : k < 30 ? DT.POLICE : DT.SEDAN;
+}
+
+// Collect the detail instances whose anchor lies in chunk (cx, cz).
+//   ctx.vox    the chunk's voxels          ctx.light(px, py, pz, nx, ny, nz) -> [sky, moon, r, g, b]
+function DT_place(cx, cz, ctx) {
+  const list = [];
+  const vox = ctx.vox, H = WG_H, ox = cx * 16, oz = cz * 16;
+  const at = (x, y, z) => vox[(x * 16 + z) * H + y];
+  const put = function (type, lx, y, lz, yaw, tint, lightN, flags, phase) {
+    const n = lightN || [0, 1, 0];
+    const L = ctx.light(lx + n[0] * 0.35, y + 0.5 + n[1] * 0.35, lz + n[2] * 0.35, n[0], n[1], n[2]);
+    list.push({ t: type, x: ox + lx, y: y, z: oz + lz, yaw: yaw, tint: tint || [255, 255, 255], L: L, fl: flags || 0, ph: phase || 0 });
+  };
+  const col = { kind: 0, top: 0, b: null }, ncol = { kind: 0, top: 0, b: null };
+
+  for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+    const x = ox + i, z = oz + j;
+    WG_colInfo(x, z, col);
+    const kd = col.kind;
+    const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
+
+    // ── parked cars: one per car, at its first column and first lane column ──
+    if (kd === WG_K.ROAD) {
+      const car = WG_carFor(x, z);
+      const first = car && car.i === 0 && (car.axis ? (ux === 2 || ux === 6) : (uz === 2 || uz === 6));
+      if (first && at(i, WG_GY + 1, j) === BK.PROXY) {
+        const mid = car.a0 + 2;
+        const lx = car.axis ? Math.floor(x / WG_PITCH) * WG_PITCH + (car.lane ? 7 : 3) - ox : mid - ox;
+        const lz = car.axis ? mid - oz : Math.floor(z / WG_PITCH) * WG_PITCH + (car.lane ? 7 : 3) - oz;
+        const yaw = car.axis ? (car.lane ? 0 : Math.PI) : (car.lane ? Math.PI / 2 : -Math.PI / 2);
+        const type = DT_carType(car.h);
+        const tint = DT_PAINT[(car.h >>> 12) % DT_PAINT.length];
+        put(type, lx, WG_GY + 1, lz, yaw, tint, null, 0, (car.h & 255));
+      }
+    }
+
+    // ── lamp posts ──
+    if (kd === WG_K.SIDEWALK || kd === WG_K.ROAD) {
+      const lamp = WG_lampAt(x, z);
+      if (lamp && lamp.part === 1 && at(i, WG_GY + 2, j) === BK.PROXY) {
+        const alongZ = ux < WG_ST && uz >= WG_ST;
+        const yaw = alongZ ? (lamp.dir > 0 ? Math.PI / 2 : -Math.PI / 2) : (lamp.dir > 0 ? 0 : Math.PI);
+        put(DT.LAMP, i + 0.5, WG_GY + 2, j + 0.5, yaw);
+      }
+    }
+
+    // ── street clutter ──
+    if (kd === WG_K.SIDEWALK && at(i, WG_GY + 2, j) === 0) {
+      const h = NZ_hash(x, z, 61);
+      const corner = (ux === 1 || ux === 8) && (uz === 1 || uz === 8) && (ux < WG_ST && uz < WG_ST);
+      if (corner) {
+        // a traffic light on each corner of the crossing, facing the lane it rules
+        const yaw = ux === 1 ? (uz === 1 ? 0 : -Math.PI / 2) : (uz === 1 ? Math.PI / 2 : Math.PI);
+        put(DT.SIGNAL, i + 0.5, WG_GY + 2, j + 0.5, yaw, null, null, 0, (ux === uz) ? 0 : 1);
+      } else if ((ux === 1 || ux === 8 || uz === 1 || uz === 8) && h % 197 === 0) {
+        put(DT.HYDRANT, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 8) % 4 * Math.PI / 2);
+      } else if ((ux === 1 || ux === 8) && h % 331 === 5) {
+        put(DT.MAILBOX, i + 0.5, WG_GY + 2, j + 0.5, ux === 1 ? Math.PI / 2 : -Math.PI / 2);
+      } else if (ux === 0 || ux === 9 || uz === 0 || uz === 9) {
+        // against the building line
+        if (h % 19 === 3) put(DT.TRASHCAN, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 6) % 8 * Math.PI / 4);
+        else if (h % 29 === 7) put(DT.BAGS, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 9) % 8 * Math.PI / 4);
+      }
+    }
+    if (kd === WG_K.ROAD && at(i, WG_GY + 1, j) === 0 && NZ_hash(x, z, 13) % 419 === 0) {
+      put(DT.MANHOLE, i + 0.5, WG_GY + 1, j + 0.5, 0, null, null, 0, NZ_hash(x, z, 14) & 255);
+    }
+
+    // ── cables across the street, from facade to facade ──
+    if (ux === 0 && uz >= WG_ST && NZ_mod(z, 13) === 6) {
+      const h = NZ_hash(Math.floor(x / WG_PITCH), z, 3);
+      if (h % 5 < 2) {
+        WG_colInfo(x - 1, z, ncol);
+        const lt = ncol.kind === WG_K.BUILDING ? ncol.top : 0;
+        WG_colInfo(x + WG_ST, z, ncol);
+        const rt = ncol.kind === WG_K.BUILDING ? ncol.top : 0;
+        const top = Math.min(lt, rt);
+        if (top > WG_BASE + 10) {
+          const y = WG_BASE + 8 + ((h >>> 4) % Math.min(16, top - WG_BASE - 9));
+          put(DT.WIRE, i, y, j + 0.5, Math.PI / 2, null, null, 0, (h >>> 12) & 255);
+        }
+      }
+    }
+
+    if (kd !== WG_K.BUILDING || !col.b) continue;
+    const b = col.b, st = WG_STY[b.st], T = col.top;
+
+    // ── facade fittings, on every exposed side of this column ──
+    for (let s = 0; s < 4; s++) {
+      const nx = DT_NX[s], nz = DT_NZ[s];
+      WG_colInfo(x + nx, z + nz, ncol);
+      const low = ncol.kind === WG_K.BUILDING ? Math.max(WG_BASE, ncol.top) : WG_BASE;
+      if (low >= T - 1) continue;
+      const u = (s < 2 ? z : x) + b.wo, iu = NZ_mod(u, st.WP), cu = Math.floor(u / st.WP);
+      const a0 = s < 2 ? b.z0 : b.x0, a1 = s < 2 ? b.z1 : b.x1, av = s < 2 ? z : x;
+      if (av === a0 || av === a1 - 1) continue;                      // corners stay plain
+      const lx = i + 0.5 + nx * 0.5, lz = j + 0.5 + nz * 0.5, yaw = DT_YAW[s], nv = [nx, 0, nz];
+      const floors = Math.floor((T - 1 - WG_BASE) / st.FH);
+
+      // air conditioners under some windows
+      if (iu === 1 && st.FH >= 4 && b.st !== 1 && b.st !== 4 && b.st !== 7 && !b.special) {
+        for (let f = 1; f < floors; f++) {
+          const y = WG_BASE + f * st.FH + st.wy;
+          if (y - 1 < low) continue;
+          if (NZ_hash(b.seed, s * 31 + f, cu) % 100 < 9) put(DT.ACUNIT, lx, y - 0.75, lz, yaw, null, nv);
+        }
+      }
+      // fire escapes down the face of some brick and carnival blocks
+      if ((b.st === 3 || b.st === 7) && a1 - a0 >= 14) {
+        const h = NZ_hash(b.seed, s, 9);
+        if (h % 100 < 42 && av === a0 + 4 + ((h >>> 8) % (a1 - a0 - 10))) {
+          for (let f = 1; f <= floors - 1; f++) {
+            const y = WG_BASE + f * st.FH;
+            if (y >= low + 2) put(DT.FIREESC, lx, y, lz, yaw, null, nv, 0, f === 1 ? 1 : 0);
+          }
+        }
+      }
+      // a drain pipe near one corner
+      if (av === a0 + 1 && NZ_hash(b.seed, s, 11) % 100 < 45 && b.st !== 1) {
+        for (let y = Math.max(WG_BASE, low); y + 4 <= T - 1; y += 4) put(DT.PIPE, lx, y, lz, yaw, null, nv);
+      }
+      // a cornice under the roof edge of the older styles
+      if ((b.st === 2 || b.st === 3 || b.st === 4) && T - 2 > low) put(DT.CORNICE, lx, T - 2, lz, yaw, b.st === 3 ? [180, 170, 162] : [215, 218, 225], nv);
+      // awnings over open shops
+      if (st.store && !b.special && low <= WG_BASE && T > WG_BASE + 6) {
+        const n = WG_shopCells(st) * st.WP, su = Math.floor(u / n);
+        if (u === su * n + (n >> 1) && WG_shop(b, s, su * WG_shopCells(st), st)) {
+          const h = NZ_hash(b.seed + s * 17, su, 83);
+          if (h % 100 < 55) put(DT.AWNING, lx, WG_BASE + 3.0, lz, yaw, DT_AWN[(h >>> 8) % DT_AWN.length], nv, 0, h & 255);
+        }
+      }
+    }
+
+    // ── on the flat roofs ──
+    if (b.roof === 0 && !b.special && T < H - 6 && x > b.x0 + 2 && x < b.x1 - 3 && z > b.z0 + 2 && z < b.z1 - 3 && at(i, T, j) === 0) {
+      const h = NZ_hash(x, z, 555);
+      if (h % 700 === 1) put(DT.ROOFAC, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+      else if (h % 500 === 3) put(DT.ROOFVENT, i + 0.5, T, j + 0.5, 0, null, null, 0, (h >>> 9) & 255);
+      else if (h % 1100 === 5) put(DT.DISH, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+      else if (h % 1500 === 7) put(DT.ROOFPIPES, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+    }
+  }
+  return DT_pack(list);
+}
+
+var DT_AWN = [[140, 32, 34], [26, 80, 70], [32, 44, 96], [150, 116, 36], [68, 32, 80], [48, 50, 58]];
+
+// Pack sorted by type, with a table of [type, first, count] so the renderer can copy
+// whole runs.
+function DT_pack(list) {
+  list.sort(function (a, b) { return a.t - b.t; });
+  const n = list.length, data = new Uint8Array(n * DT_BYTES), f = new Float32Array(data.buffer), table = [];
+  for (let i = 0; i < n; i++) {
+    const e = list[i], o = i * DT_BYTES;
+    f[i * 7] = e.x; f[i * 7 + 1] = e.y; f[i * 7 + 2] = e.z; f[i * 7 + 3] = e.yaw;
+    data[o + 16] = e.tint[0]; data[o + 17] = e.tint[1]; data[o + 18] = e.tint[2]; data[o + 19] = e.fl;
+    data[o + 20] = Math.min(255, e.L[2] * 127.5); data[o + 21] = Math.min(255, e.L[3] * 127.5); data[o + 22] = Math.min(255, e.L[4] * 127.5);
+    data[o + 23] = Math.min(255, e.L[0] * 255);
+    data[o + 24] = Math.min(255, e.L[1] * 255); data[o + 25] = e.ph;
+    if (!table.length || table[table.length - 3] !== e.t) table.push(e.t, i, 1);
+    else table[table.length - 1]++;
+  }
+  return { data: data, table: table, n: n };
+}
+
+
 // bake
 // ═══════════════════════════════════════════════════════════════════════
 //  BAKE — turns a chunk of voxels into a lit mesh. Shared with the worker.
@@ -1921,7 +2133,7 @@ function* BX_bake(cx, cz, env) {
       const rb = (((x + 16) * 48) + (z + 16)) * H;
       for (let y = 1; y <= maxY; y++) {
         const b = vox[base + y];
-        if (b === 0) continue;
+        if (b === 0 || b === BK.PROXY) continue;
         const isWater = (BK_FLAGS[b] & BK_FL_TRANS) !== 0;
         for (let f = 0; f < 6; f++) {
           const F = BX_FACE[f], n = F.n;
@@ -2032,12 +2244,37 @@ function* BX_bake(cx, cz, env) {
     const rb = (((x + 16) * 48) + (z + 16)) * H;
     let y = Math.min(H - 2, gen.maxY);
     for (; y > 0; y--) {
-      if (!reg[rb + y]) continue;
+      if (!reg[rb + y] || reg[rb + y] === BK.PROXY) continue;
       if ((reg[rb + y - R1] || reg[rb + y + R1]) && (reg[rb + y - R2] || reg[rb + y + R2])) break;
     }
     rain[z * 16 + x] = y + 1;
   }
-  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain };
+  // the light at a point in the open, for the detail models: sky, moon and lamps
+  function light(px, py, pz, nx, ny, nz) {
+    const cx3 = NZ_clamp(Math.floor(px), -1, 16), cz3 = NZ_clamp(Math.floor(pz), -1, 16);
+    const i = cell(cx3, NZ_clamp(Math.floor(py), 1, H - 2), cz3);
+    let lr = 0, lg = 0, lb = 0;
+    const bi = (Math.floor(px) + 24) >> 3, bj = (Math.floor(pz) + 24) >> 3;
+    for (let ii = bi - 2; ii <= bi + 2; ii++) for (let jj = bj - 2; jj <= bj + 2; jj++) {
+      if (ii < 0 || ii > 7 || jj < 0 || jj > 7) continue;
+      const bk = buckets[ii * 8 + jj];
+      for (let q = 0; q < bk.length; q++) {
+        const e = bk[q];
+        const dx = e[0] - px, dy = e[1] - py, dz = e[2] - pz, d2 = dx * dx + dy * dy + dz * dz, R = e[7];
+        if (d2 >= R * R) continue;
+        const d = Math.sqrt(d2) + 1e-4;
+        // a model shows many faces, so light it from the side as well as from the front
+        const nd = 0.55 + 0.45 * Math.max(0, (nx * dx + ny * dy + nz * dz) / d);
+        const fall = 1 - d / R, str = e[6] * fall * fall * nd;
+        if (str < 0.015) continue;
+        if (BX_blocked(reg, px + 16, py, pz + 16, e[0] + 16, e[1], e[2] + 16)) continue;
+        lr += e[3] * str; lg += e[4] * str; lb += e[5] * str;
+      }
+    }
+    return [cAmb[i], cMoon[i], lr, lg, lb];
+  }
+  const detail = DT_place(cx, cz, { vox: vox, light: light });
+  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain, detail: detail };
 }
 
 
@@ -2107,12 +2344,12 @@ function JB_package(cx, cz, out) {
   return {
     t: 'chunk', cx: cx, cz: cz,
     opaque: out.opaque, water: out.water, emitters: out.emitters,
-    vox: g.vox.slice(), top: g.top.slice(), maxY: out.maxY, rain: out.rain,
+    vox: g.vox.slice(), top: g.top.slice(), maxY: out.maxY, rain: out.rain, detail: out.detail,
   };
 }
 
 function JB_transfers(m) {
-  return [m.opaque.v.buffer, m.opaque.i.buffer, m.water.v.buffer, m.water.i.buffer, m.vox.buffer, m.top.buffer, m.rain.buffer];
+  return [m.opaque.v.buffer, m.opaque.i.buffer, m.water.v.buffer, m.water.i.buffer, m.vox.buffer, m.top.buffer, m.rain.buffer, m.detail.data.buffer];
 }
 
 
@@ -2436,7 +2673,11 @@ var BK_FLAGS = new Uint8Array(256);
   def('BLADE_RED', 255, 48, 48, 0, 2.0);
   def('BLADE_WHITE', 235, 240, 255, 0, 2.0);
   def('BILLBOARD', 255, 255, 255, 0, 1.2);
+  // invisible but solid: where a detail model (a car, a lamp post) must stop a body
+  def('PROXY', 0, 0, 0, 0);
 })();
+
+BK_OPAQUE[BK.PROXY] = 0;          // solid to bodies, but it neither hides faces nor shades
 
 // Convenience predicates for the mesher.
 function BK_isSolid(id) { return BK_SOLID[id] === 1; }
@@ -2936,34 +3177,13 @@ function WG_lampAt(x, z) {
   return null;
 }
 
-// Parked cars: a 4x2x2 shape in the kerbside lanes, placed by hash. Returns the
-// block at (x, dy, z) or 0.
-var WG_CARCOL = [];
-(function () { WG_CARCOL = [BK.CAR_RED, BK.CAR_BLUE, BK.CAR_WHITE, BK.CAR_BLACK, BK.CAR_YELLOW, BK.CAR_BLACK, BK.CAR_WHITE]; })();
+// The blocks under a parked car. The car itself is a detail model (see detail.js);
+// these only stop bodies: a full layer four long, and the cabin's two above it.
 function WG_carBlock(x, dy, z) {
   if (dy > 1) return 0;
-  const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
-  let along, lane, strip;
-  if (ux < WG_ST && uz >= WG_ST) {                    // street along z
-    if (!((ux >= 2 && ux <= 3) || (ux >= 6 && ux <= 7))) return 0;
-    lane = ux <= 3 ? 0 : 1; strip = Math.floor(x / WG_PITCH) * 2 + lane; along = z;
-  } else if (uz < WG_ST && ux >= WG_ST) {             // street along x
-    if (!((uz >= 2 && uz <= 3) || (uz >= 6 && uz <= 7))) return 0;
-    lane = uz <= 3 ? 0 : 1; strip = Math.floor(z / WG_PITCH) * 2 + lane + 1000; along = x;
-  } else return 0;
-  const slot = Math.floor(along / 10), la = NZ_mod(along, 10);
-  const h = NZ_hash(slot, strip, 77);
-  if ((h & 255) / 255 > 0.38) return 0;
-  const off = (h >>> 8) % 5;
-  // The whole car must sit clear of the crossings. Deciding that per column would
-  // slice a car in half at the edge of the exclusion zone, so decide it per car.
-  const m0 = NZ_mod(slot * 10 + off, WG_PITCH);
-  if (m0 < WG_ST + 2 || m0 + 3 > WG_PITCH - 4) return 0;
-  const i = la - off;
-  if (i < 0 || i > 3) return 0;
-  const col = WG_CARCOL[(h >>> 16) % WG_CARCOL.length];
-  if (dy === 0) return i === 0 ? BK.HEADLIGHT : (i === 3 ? BK.TAILLIGHT : col);
-  return (i === 1 || i === 2) ? BK.GLASS : 0;
+  const car = WG_carFor(x, z);
+  if (!car) return 0;
+  return (dy === 0 || car.i === 1 || car.i === 2) ? BK.PROXY : 0;
 }
 
 // ── filling a chunk ───────────────────────────────────────────────────────
@@ -3085,9 +3305,10 @@ function WG_genChunk(cx, cz) {
         const lamp = WG_lampAt(x, z);
         if (lamp) {
           const y0 = WG_GY + 2;
-          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.LAMP_POLE; t = y0 + 7; }
-          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.LAMP_POLE; t = y0 + 7; }
-          else { vox[col + y0 + 6] = BK.LAMP_LIGHT; vox[col + y0 + 7] = BK.LAMP_POLE; t = y0 + 8; }
+          // the lamp post is a detail model; these blocks only stop bodies where it stands
+          if (lamp.part === 1) { for (let y = y0; y <= y0 + 6; y++) vox[col + y] = BK.PROXY; t = y0 + 7; }
+          else if (lamp.part === 2) { vox[col + y0 + 6] = BK.PROXY; t = y0 + 7; }
+          else { vox[col + y0 + 6] = BK.PROXY; vox[col + y0 + 7] = BK.PROXY; t = y0 + 8; }
         } else if (kd === WG_K.ROAD) {
           for (let dy = 0; dy < 2; dy++) {
             const cb = WG_carBlock(x, dy, z);
@@ -3778,6 +3999,234 @@ LM_init();
 var WG_SPAWN = LM.spawn;
 
 
+// ═══ DETAIL ═══
+// ═══════════════════════════════════════════════════════════════════════
+//  DETAIL — where the small things go. Shared with the worker.
+//
+//  Cars, lamp posts, fire escapes, air conditioners, drain pipes, awnings,
+//  cornices, cables, traffic lights, manholes and the clutter of a sidewalk are
+//  not voxels of the world: they are finer voxel models, placed by rules that are
+//  pure functions of (x, y, z) like the rest of the city, and drawn instanced.
+//  Where one must still stop a body (a parked car, a lamp pole) the world keeps an
+//  invisible PROXY block in its place.
+//
+//  A record is 28 bytes: position and yaw (4 floats), tint rgb + flags, the lamp
+//  light rgb + sky at that spot, moon visibility + a phase for blinking.
+// ═══════════════════════════════════════════════════════════════════════
+
+var DT = {
+  SEDAN: 0, TAXI: 1, POLICE: 2, SUV: 3, VAN: 4, LAMP: 5, HYDRANT: 6, TRASHCAN: 7, BAGS: 8, MAILBOX: 9,
+  SIGNAL: 10, MANHOLE: 11, ACUNIT: 12, FIREESC: 13, PIPE: 14, AWNING: 15, CORNICE: 16, WIRE: 17,
+  ROOFVENT: 18, ROOFAC: 19, DISH: 20, ROOFPIPES: 21, HELI: 22, ROTOR: 23, COUNT: 24,
+};
+var DT_BYTES = 28;
+
+// wall faces, in the order the facade generator numbers them: -x, +x, -z, +z
+var DT_NX = [-1, 1, 0, 0], DT_NZ = [0, 0, -1, 1];
+var DT_YAW = [-Math.PI / 2, Math.PI / 2, Math.PI, 0];      // model front (+z) turned to the face's normal
+
+// The car parked over column (x, z), or null: {a0: first along-coordinate, lane, axis, h}
+function WG_carFor(x, z) {
+  const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
+  let along, lane, strip, axis;
+  if (ux < WG_ST && uz >= WG_ST) {                    // street along z
+    if (!((ux >= 2 && ux <= 3) || (ux >= 6 && ux <= 7))) return null;
+    const s = Math.floor(x / WG_PITCH);
+    if (WG_isAvenue(s)) return null;                  // avenues carry moving traffic instead
+    lane = ux <= 3 ? 0 : 1; strip = s * 2 + lane; along = z; axis = 1;
+  } else if (uz < WG_ST && ux >= WG_ST) {             // street along x
+    if (!((uz >= 2 && uz <= 3) || (uz >= 6 && uz <= 7))) return null;
+    lane = uz <= 3 ? 0 : 1; strip = Math.floor(z / WG_PITCH) * 2 + lane + 1000; along = x; axis = 0;
+  } else return null;
+  const slot = Math.floor(along / 10), la = NZ_mod(along, 10);
+  const h = NZ_hash(slot, strip, 77);
+  if ((h & 255) / 255 > 0.38) return null;
+  const off = (h >>> 8) % 5;
+  // The whole car must sit clear of the crossings. Deciding that per column would
+  // slice a car in half at the edge of the exclusion zone, so decide it per car.
+  const m0 = NZ_mod(slot * 10 + off, WG_PITCH);
+  if (m0 < WG_ST + 2 || m0 + 3 > WG_PITCH - 4) return null;
+  const i = la - off;
+  if (i < 0 || i > 3) return null;
+  return { a0: slot * 10 + off, i: i, lane: lane, axis: axis, h: h };
+}
+
+// Every other north-south street is an avenue: traffic flows on it.
+function WG_isAvenue(s) { return NZ_mod(s, 2) === 0; }
+
+// body colours, sRGB
+var DT_PAINT = [[118, 20, 24], [28, 48, 100], [168, 170, 178], [20, 22, 26], [18, 20, 24], [92, 96, 104], [20, 56, 40], [150, 154, 162]];
+
+// Which car model a hash picks.
+function DT_carType(h) {
+  const k = (h >>> 20) & 31;
+  return k < 15 ? DT.SEDAN : k < 21 ? DT.SUV : k < 24 ? DT.VAN : k < 28 ? DT.TAXI : k < 30 ? DT.POLICE : DT.SEDAN;
+}
+
+// Collect the detail instances whose anchor lies in chunk (cx, cz).
+//   ctx.vox    the chunk's voxels          ctx.light(px, py, pz, nx, ny, nz) -> [sky, moon, r, g, b]
+function DT_place(cx, cz, ctx) {
+  const list = [];
+  const vox = ctx.vox, H = WG_H, ox = cx * 16, oz = cz * 16;
+  const at = (x, y, z) => vox[(x * 16 + z) * H + y];
+  const put = function (type, lx, y, lz, yaw, tint, lightN, flags, phase) {
+    const n = lightN || [0, 1, 0];
+    const L = ctx.light(lx + n[0] * 0.35, y + 0.5 + n[1] * 0.35, lz + n[2] * 0.35, n[0], n[1], n[2]);
+    list.push({ t: type, x: ox + lx, y: y, z: oz + lz, yaw: yaw, tint: tint || [255, 255, 255], L: L, fl: flags || 0, ph: phase || 0 });
+  };
+  const col = { kind: 0, top: 0, b: null }, ncol = { kind: 0, top: 0, b: null };
+
+  for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) {
+    const x = ox + i, z = oz + j;
+    WG_colInfo(x, z, col);
+    const kd = col.kind;
+    const ux = NZ_mod(x, WG_PITCH), uz = NZ_mod(z, WG_PITCH);
+
+    // ── parked cars: one per car, at its first column and first lane column ──
+    if (kd === WG_K.ROAD) {
+      const car = WG_carFor(x, z);
+      const first = car && car.i === 0 && (car.axis ? (ux === 2 || ux === 6) : (uz === 2 || uz === 6));
+      if (first && at(i, WG_GY + 1, j) === BK.PROXY) {
+        const mid = car.a0 + 2;
+        const lx = car.axis ? Math.floor(x / WG_PITCH) * WG_PITCH + (car.lane ? 7 : 3) - ox : mid - ox;
+        const lz = car.axis ? mid - oz : Math.floor(z / WG_PITCH) * WG_PITCH + (car.lane ? 7 : 3) - oz;
+        const yaw = car.axis ? (car.lane ? 0 : Math.PI) : (car.lane ? Math.PI / 2 : -Math.PI / 2);
+        const type = DT_carType(car.h);
+        const tint = DT_PAINT[(car.h >>> 12) % DT_PAINT.length];
+        put(type, lx, WG_GY + 1, lz, yaw, tint, null, 0, (car.h & 255));
+      }
+    }
+
+    // ── lamp posts ──
+    if (kd === WG_K.SIDEWALK || kd === WG_K.ROAD) {
+      const lamp = WG_lampAt(x, z);
+      if (lamp && lamp.part === 1 && at(i, WG_GY + 2, j) === BK.PROXY) {
+        const alongZ = ux < WG_ST && uz >= WG_ST;
+        const yaw = alongZ ? (lamp.dir > 0 ? Math.PI / 2 : -Math.PI / 2) : (lamp.dir > 0 ? 0 : Math.PI);
+        put(DT.LAMP, i + 0.5, WG_GY + 2, j + 0.5, yaw);
+      }
+    }
+
+    // ── street clutter ──
+    if (kd === WG_K.SIDEWALK && at(i, WG_GY + 2, j) === 0) {
+      const h = NZ_hash(x, z, 61);
+      const corner = (ux === 1 || ux === 8) && (uz === 1 || uz === 8) && (ux < WG_ST && uz < WG_ST);
+      if (corner) {
+        // a traffic light on each corner of the crossing, facing the lane it rules
+        const yaw = ux === 1 ? (uz === 1 ? 0 : -Math.PI / 2) : (uz === 1 ? Math.PI / 2 : Math.PI);
+        put(DT.SIGNAL, i + 0.5, WG_GY + 2, j + 0.5, yaw, null, null, 0, (ux === uz) ? 0 : 1);
+      } else if ((ux === 1 || ux === 8 || uz === 1 || uz === 8) && h % 197 === 0) {
+        put(DT.HYDRANT, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 8) % 4 * Math.PI / 2);
+      } else if ((ux === 1 || ux === 8) && h % 331 === 5) {
+        put(DT.MAILBOX, i + 0.5, WG_GY + 2, j + 0.5, ux === 1 ? Math.PI / 2 : -Math.PI / 2);
+      } else if (ux === 0 || ux === 9 || uz === 0 || uz === 9) {
+        // against the building line
+        if (h % 19 === 3) put(DT.TRASHCAN, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 6) % 8 * Math.PI / 4);
+        else if (h % 29 === 7) put(DT.BAGS, i + 0.5, WG_GY + 2, j + 0.5, (h >>> 9) % 8 * Math.PI / 4);
+      }
+    }
+    if (kd === WG_K.ROAD && at(i, WG_GY + 1, j) === 0 && NZ_hash(x, z, 13) % 419 === 0) {
+      put(DT.MANHOLE, i + 0.5, WG_GY + 1, j + 0.5, 0, null, null, 0, NZ_hash(x, z, 14) & 255);
+    }
+
+    // ── cables across the street, from facade to facade ──
+    if (ux === 0 && uz >= WG_ST && NZ_mod(z, 13) === 6) {
+      const h = NZ_hash(Math.floor(x / WG_PITCH), z, 3);
+      if (h % 5 < 2) {
+        WG_colInfo(x - 1, z, ncol);
+        const lt = ncol.kind === WG_K.BUILDING ? ncol.top : 0;
+        WG_colInfo(x + WG_ST, z, ncol);
+        const rt = ncol.kind === WG_K.BUILDING ? ncol.top : 0;
+        const top = Math.min(lt, rt);
+        if (top > WG_BASE + 10) {
+          const y = WG_BASE + 8 + ((h >>> 4) % Math.min(16, top - WG_BASE - 9));
+          put(DT.WIRE, i, y, j + 0.5, Math.PI / 2, null, null, 0, (h >>> 12) & 255);
+        }
+      }
+    }
+
+    if (kd !== WG_K.BUILDING || !col.b) continue;
+    const b = col.b, st = WG_STY[b.st], T = col.top;
+
+    // ── facade fittings, on every exposed side of this column ──
+    for (let s = 0; s < 4; s++) {
+      const nx = DT_NX[s], nz = DT_NZ[s];
+      WG_colInfo(x + nx, z + nz, ncol);
+      const low = ncol.kind === WG_K.BUILDING ? Math.max(WG_BASE, ncol.top) : WG_BASE;
+      if (low >= T - 1) continue;
+      const u = (s < 2 ? z : x) + b.wo, iu = NZ_mod(u, st.WP), cu = Math.floor(u / st.WP);
+      const a0 = s < 2 ? b.z0 : b.x0, a1 = s < 2 ? b.z1 : b.x1, av = s < 2 ? z : x;
+      if (av === a0 || av === a1 - 1) continue;                      // corners stay plain
+      const lx = i + 0.5 + nx * 0.5, lz = j + 0.5 + nz * 0.5, yaw = DT_YAW[s], nv = [nx, 0, nz];
+      const floors = Math.floor((T - 1 - WG_BASE) / st.FH);
+
+      // air conditioners under some windows
+      if (iu === 1 && st.FH >= 4 && b.st !== 1 && b.st !== 4 && b.st !== 7 && !b.special) {
+        for (let f = 1; f < floors; f++) {
+          const y = WG_BASE + f * st.FH + st.wy;
+          if (y - 1 < low) continue;
+          if (NZ_hash(b.seed, s * 31 + f, cu) % 100 < 9) put(DT.ACUNIT, lx, y - 0.75, lz, yaw, null, nv);
+        }
+      }
+      // fire escapes down the face of some brick and carnival blocks
+      if ((b.st === 3 || b.st === 7) && a1 - a0 >= 14) {
+        const h = NZ_hash(b.seed, s, 9);
+        if (h % 100 < 42 && av === a0 + 4 + ((h >>> 8) % (a1 - a0 - 10))) {
+          for (let f = 1; f <= floors - 1; f++) {
+            const y = WG_BASE + f * st.FH;
+            if (y >= low + 2) put(DT.FIREESC, lx, y, lz, yaw, null, nv, 0, f === 1 ? 1 : 0);
+          }
+        }
+      }
+      // a drain pipe near one corner
+      if (av === a0 + 1 && NZ_hash(b.seed, s, 11) % 100 < 45 && b.st !== 1) {
+        for (let y = Math.max(WG_BASE, low); y + 4 <= T - 1; y += 4) put(DT.PIPE, lx, y, lz, yaw, null, nv);
+      }
+      // a cornice under the roof edge of the older styles
+      if ((b.st === 2 || b.st === 3 || b.st === 4) && T - 2 > low) put(DT.CORNICE, lx, T - 2, lz, yaw, b.st === 3 ? [180, 170, 162] : [215, 218, 225], nv);
+      // awnings over open shops
+      if (st.store && !b.special && low <= WG_BASE && T > WG_BASE + 6) {
+        const n = WG_shopCells(st) * st.WP, su = Math.floor(u / n);
+        if (u === su * n + (n >> 1) && WG_shop(b, s, su * WG_shopCells(st), st)) {
+          const h = NZ_hash(b.seed + s * 17, su, 83);
+          if (h % 100 < 55) put(DT.AWNING, lx, WG_BASE + 3.0, lz, yaw, DT_AWN[(h >>> 8) % DT_AWN.length], nv, 0, h & 255);
+        }
+      }
+    }
+
+    // ── on the flat roofs ──
+    if (b.roof === 0 && !b.special && T < H - 6 && x > b.x0 + 2 && x < b.x1 - 3 && z > b.z0 + 2 && z < b.z1 - 3 && at(i, T, j) === 0) {
+      const h = NZ_hash(x, z, 555);
+      if (h % 700 === 1) put(DT.ROOFAC, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+      else if (h % 500 === 3) put(DT.ROOFVENT, i + 0.5, T, j + 0.5, 0, null, null, 0, (h >>> 9) & 255);
+      else if (h % 1100 === 5) put(DT.DISH, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+      else if (h % 1500 === 7) put(DT.ROOFPIPES, i + 0.5, T, j + 0.5, (h >>> 10) % 4 * Math.PI / 2);
+    }
+  }
+  return DT_pack(list);
+}
+
+var DT_AWN = [[140, 32, 34], [26, 80, 70], [32, 44, 96], [150, 116, 36], [68, 32, 80], [48, 50, 58]];
+
+// Pack sorted by type, with a table of [type, first, count] so the renderer can copy
+// whole runs.
+function DT_pack(list) {
+  list.sort(function (a, b) { return a.t - b.t; });
+  const n = list.length, data = new Uint8Array(n * DT_BYTES), f = new Float32Array(data.buffer), table = [];
+  for (let i = 0; i < n; i++) {
+    const e = list[i], o = i * DT_BYTES;
+    f[i * 7] = e.x; f[i * 7 + 1] = e.y; f[i * 7 + 2] = e.z; f[i * 7 + 3] = e.yaw;
+    data[o + 16] = e.tint[0]; data[o + 17] = e.tint[1]; data[o + 18] = e.tint[2]; data[o + 19] = e.fl;
+    data[o + 20] = Math.min(255, e.L[2] * 127.5); data[o + 21] = Math.min(255, e.L[3] * 127.5); data[o + 22] = Math.min(255, e.L[4] * 127.5);
+    data[o + 23] = Math.min(255, e.L[0] * 255);
+    data[o + 24] = Math.min(255, e.L[1] * 255); data[o + 25] = e.ph;
+    if (!table.length || table[table.length - 3] !== e.t) table.push(e.t, i, 1);
+    else table[table.length - 1]++;
+  }
+  return { data: data, table: table, n: n };
+}
+
+
 // ═══ BAKE ═══
 // ═══════════════════════════════════════════════════════════════════════
 //  BAKE — turns a chunk of voxels into a lit mesh. Shared with the worker.
@@ -4032,7 +4481,7 @@ function* BX_bake(cx, cz, env) {
       const rb = (((x + 16) * 48) + (z + 16)) * H;
       for (let y = 1; y <= maxY; y++) {
         const b = vox[base + y];
-        if (b === 0) continue;
+        if (b === 0 || b === BK.PROXY) continue;
         const isWater = (BK_FLAGS[b] & BK_FL_TRANS) !== 0;
         for (let f = 0; f < 6; f++) {
           const F = BX_FACE[f], n = F.n;
@@ -4143,12 +4592,37 @@ function* BX_bake(cx, cz, env) {
     const rb = (((x + 16) * 48) + (z + 16)) * H;
     let y = Math.min(H - 2, gen.maxY);
     for (; y > 0; y--) {
-      if (!reg[rb + y]) continue;
+      if (!reg[rb + y] || reg[rb + y] === BK.PROXY) continue;
       if ((reg[rb + y - R1] || reg[rb + y + R1]) && (reg[rb + y - R2] || reg[rb + y + R2])) break;
     }
     rain[z * 16 + x] = y + 1;
   }
-  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain };
+  // the light at a point in the open, for the detail models: sky, moon and lamps
+  function light(px, py, pz, nx, ny, nz) {
+    const cx3 = NZ_clamp(Math.floor(px), -1, 16), cz3 = NZ_clamp(Math.floor(pz), -1, 16);
+    const i = cell(cx3, NZ_clamp(Math.floor(py), 1, H - 2), cz3);
+    let lr = 0, lg = 0, lb = 0;
+    const bi = (Math.floor(px) + 24) >> 3, bj = (Math.floor(pz) + 24) >> 3;
+    for (let ii = bi - 2; ii <= bi + 2; ii++) for (let jj = bj - 2; jj <= bj + 2; jj++) {
+      if (ii < 0 || ii > 7 || jj < 0 || jj > 7) continue;
+      const bk = buckets[ii * 8 + jj];
+      for (let q = 0; q < bk.length; q++) {
+        const e = bk[q];
+        const dx = e[0] - px, dy = e[1] - py, dz = e[2] - pz, d2 = dx * dx + dy * dy + dz * dz, R = e[7];
+        if (d2 >= R * R) continue;
+        const d = Math.sqrt(d2) + 1e-4;
+        // a model shows many faces, so light it from the side as well as from the front
+        const nd = 0.55 + 0.45 * Math.max(0, (nx * dx + ny * dy + nz * dz) / d);
+        const fall = 1 - d / R, str = e[6] * fall * fall * nd;
+        if (str < 0.015) continue;
+        if (BX_blocked(reg, px + 16, py, pz + 16, e[0] + 16, e[1], e[2] + 16)) continue;
+        lr += e[3] * str; lg += e[4] * str; lb += e[5] * str;
+      }
+    }
+    return [cAmb[i], cMoon[i], lr, lg, lb];
+  }
+  const detail = DT_place(cx, cz, { vox: vox, light: light });
+  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain, detail: detail };
 }
 
 
@@ -4218,12 +4692,12 @@ function JB_package(cx, cz, out) {
   return {
     t: 'chunk', cx: cx, cz: cz,
     opaque: out.opaque, water: out.water, emitters: out.emitters,
-    vox: g.vox.slice(), top: g.top.slice(), maxY: out.maxY, rain: out.rain,
+    vox: g.vox.slice(), top: g.top.slice(), maxY: out.maxY, rain: out.rain, detail: out.detail,
   };
 }
 
 function JB_transfers(m) {
-  return [m.opaque.v.buffer, m.opaque.i.buffer, m.water.v.buffer, m.water.i.buffer, m.vox.buffer, m.top.buffer, m.rain.buffer];
+  return [m.opaque.v.buffer, m.opaque.i.buffer, m.water.v.buffer, m.water.i.buffer, m.vox.buffer, m.top.buffer, m.rain.buffer, m.detail.data.buffer];
 }
 
 
@@ -5246,7 +5720,8 @@ void main() {
   vec4 g0 = texelFetch(uG0, px, 0), g1 = texelFetch(uG1, px, 0), g2 = texelFetch(uG2, px, 0), g3 = texelFetch(uG3, px, 0);
   vec3 N0 = normalize(g1.xyz * 2.0 - 1.0);
   int id = int(g1.a * 255.0 + 0.5);
-  bool ent = id >= 254;
+  bool ent = id >= 248;
+  bool det = g3.a > 0.2 && g3.a < 0.3;                 // a detail model: finer than a block
   vec3 alb = pow(g0.rgb, vec3(2.2));
   float emit = g0.a * 4.0;
   float skyV = g2.a, moonV = g3.r;
@@ -5269,7 +5744,7 @@ void main() {
     int cls = int(l0.r * 255.0 + 0.5);
     rough = l0.g; metal = l0.b;
     float boost = l0.a * 255.0 / 16.0;
-    vec2 tsz = l1.rg * 255.0 / 16.0;
+    vec2 tsz = det ? vec2(0.0) : l1.rg * 255.0 / 16.0;
     float bond = l1.b, groove = l1.a * 0.255;
     float grain = l2.r, tintV = l2.g, wetR = l2.b, kind = l2.a * 255.0;
     vec3 T, B;
@@ -5312,7 +5787,7 @@ void main() {
       }
       // the voxel's own edge: a hairline, so a wall still reads as blocks
       bool glassy = cls == MC_GLASS || cls == MC_WINDOW || cls == MC_SIGN;
-      if (uBevel > 0.0 && !glassy && cls != MC_ASPHALT && cls != MC_PAINT && cls != MC_LAVA && !(tsz.x == 1.0 && tsz.y == 1.0)) {
+      if (uBevel > 0.0 && !det && !glassy && cls != MC_ASPHALT && cls != MC_PAINT && cls != MC_LAVA && !(tsz.x == 1.0 && tsz.y == 1.0)) {
         vec2 f = fract(uv), e = min(f, 1.0 - f);
         float dj = min(e.x, e.y);
         vec2 jd = e.x < e.y ? vec2(f.x < 0.5 ? -1.0 : 1.0, 0.0) : vec2(0.0, f.y < 0.5 ? -1.0 : 1.0);
@@ -5404,7 +5879,7 @@ void main() {
         N = N0; cavity = 1.0;
         // rain running down the pane
         if (!upF) rough = clamp(rough + 0.10 * uWet * smoothstep(0.55, 0.8, noiseA(vec2(uv.x * 2.2, uv.y * 0.18 + uTime * 0.05), 3.0, fw).r), 0.03, 1.0);
-      } else if (cls == MC_SIGN) {
+      } else if (cls == MC_SIGN && !det) {
         emitCol = signFace(wp, N0, uv, fw, alb, kind, g3.g * 255.0) * emit * boost;
         alb = vec3(0.012); N = N0; rough = 0.25; cavity = 1.0;
       }
@@ -5412,7 +5887,10 @@ void main() {
       if (cls == MC_GLASS) { alb *= 0.55; f0 = 0.05; N = N0; }
       else if (cls == MC_WINDOW || cls == MC_SIGN) { emitCol = alb * emit * boost * 0.7; alb = vec3(0.012); N = N0; }
 #endif
-      if (cls == MC_EMISSIVE) {
+      if (det && (cls == MC_EMISSIVE || cls == MC_NEON || cls == MC_SIGN)) {
+        emitCol = alb * emit * boost * 0.55;          // a small lamp of its own: no lens pattern
+        alb *= 0.2; rough = 0.25; N = N0;
+      } else if (cls == MC_EMISSIVE) {
         // a lens: ribbed glass with a hot middle, not a flat white square
         vec2 f = abs(fract(uv) - 0.5);
         float m = max(f.x, f.y);
@@ -5441,7 +5919,11 @@ void main() {
         exposed = smoothstep(top - 1.7, top - 0.5, wp.y + 0.01);
       }
       float poro = clamp(rough * 1.25 - metal - 0.1, 0.0, 1.0);
-      if (upF) {
+      if (upF && det) {
+        wet = uWet * exposed * (0.55 + 0.45 * wetR) * 0.5;
+        alb *= mix(1.0, 0.78, wet * poro);
+        rough = mix(rough, max(rough * 0.6, 0.12), wet);
+      } else if (upF) {
         wet = uWet * exposed * (0.55 + 0.45 * wetR);
         float pn = noiseA(uv + 19.0, 41.0, fw).a * 0.68 + nc.r * 0.34;
         float p2 = max(smoothstep(0.545, 0.60, pn), joint * 0.7) * wetR * exposed * uWet;
@@ -5527,7 +6009,8 @@ void main() {
 
   // lamps: the bake gives the diffuse light and its shadows; the grid gives the
   // lamps themselves, for the detail normal and for the highlights
-  float eFlat = 0.0, ePP = 0.0;
+  float eFlat = 0.0, ePP = 0.0, eAll = 0.0;
+  vec3 ePPc = vec3(0.0);
   vec3 lampS = vec3(0.0);
   float aL = clamp(a + 0.012, 0.0, 1.0);
   if (dist < 235.0) {
@@ -5549,6 +6032,8 @@ void main() {
           float I = lum(L1.rgb);
           eFlat += I * f * max(dot(N0, Ld), 0.0);
           ePP += I * f * max(dot(N, Ld), 0.0);
+          eAll += I * f;
+          ePPc += L1.rgb * f * max(dot(N, Ld), 0.0);
         }
         float Rs = R * 2.4;
         if (d < Rs) {
@@ -5562,7 +6047,12 @@ void main() {
   }
   float ratio = eFlat > 0.012 ? clamp(ePP / eFlat, 0.0, 2.2) : 1.0;
   float vis = eFlat > 0.012 ? clamp(lum(lampB) / (eFlat * 0.8), 0.0, 1.0) : (N0.y > 0.5 ? 0.7 : 0.25);
-  light += lampB * ratio * capLamp * mix(1.0, ao2, 0.5);
+  if (ent || det) {
+    // models have faces that the single baked sample cannot tell apart: shade them from
+    // the lamps themselves, with the sample saying how much of their light gets here
+    float reach = eAll > 0.01 ? clamp(lum(lampB) / (eAll * 0.62), 0.0, 1.35) : 0.0;
+    light += mix(lampB * 0.55, ePPc * reach * 1.15, eAll > 0.01 ? 0.78 : 0.0) * capLamp * mix(1.0, ao2, 0.5);
+  } else light += lampB * ratio * capLamp * mix(1.0, ao2, 0.5);
   spec += lampS * vis * capLamp * uSpec;
 
   // lights that move: explosions, muzzle flashes, sparks
@@ -6349,7 +6839,7 @@ class VxWorld {
       this.pending.delete(k);
       const old = this.chunks.get(k);
       if (old) this.freeChunk(old);
-      const c = { cx: m.cx, cz: m.cz, key: k, vox: m.vox, top: m.top, maxY: m.maxY, emitters: m.emitters,
+      const c = { cx: m.cx, cz: m.cz, key: k, vox: m.vox, top: m.top, maxY: m.maxY, emitters: m.emitters, detail: m.detail,
                   o: this.upload(m.opaque), w: this.upload(m.water) };
       this.chunks.set(k, c);
       if (m.rain) {
@@ -6739,6 +7229,512 @@ function FR_upload(gl, m) {
 }
 
 
+// ═══ DETMODELS ═══
+// ═══════════════════════════════════════════════════════════════════════
+//  DETAIL MODELS — the meshes the detail instances use, built from code at
+//  1/8 block per voxel. Front is +z, the ground (or the wall plane) is 0.
+//  Each voxel names a material by block id, so paint, chrome, glass, rust and
+//  cloth are shaded by the same material code as the city.
+// ═══════════════════════════════════════════════════════════════════════
+
+var DM_VS = 0.125;
+
+function DM_new(name) { const M = new VxModel(name, DM_VS); M.part(name, null, 0, 0, 0); return M; }
+// a box [x0,x1) x [y0,y1) x [z0,z1) of one material
+function DM_box(M, x0, y0, z0, x1, y1, z1, hex, mat, bl) {
+  const P = M.parts[0], em = (mat && BK_EMIT[mat]) ? BK_EMIT[mat] / 4 : 0;
+  for (let x = x0; x < x1; x++) for (let y = y0; y < y1; y++) for (let z = z0; z < z1; z++) P.at(x, y, z, hex, em, mat, bl);
+}
+function DM_erase(M, x0, y0, z0, x1, y1, z1) { M.parts[0].erase(x0, y0, z0, x1, y1, z1); }
+// a solid of revolution about the y axis: radius r(y) between y0 and y1
+function DM_round(M, cx, cz, y0, y1, r, hex, mat, bl) {
+  const P = M.parts[0], em = (mat && BK_EMIT[mat]) ? BK_EMIT[mat] / 4 : 0;
+  for (let y = y0; y < y1; y++) {
+    const rr = typeof r === 'function' ? r(y) : r;
+    for (let x = Math.floor(cx - rr - 1); x <= cx + rr; x++) for (let z = Math.floor(cz - rr - 1); z <= cz + rr; z++) {
+      if (Math.hypot(x + 0.5 - cx, z + 0.5 - cz) <= rr) P.at(x, y, z, hex, em, mat, bl);
+    }
+  }
+}
+
+// ── vehicles ──────────────────────────────────────────────────────────────
+// opts: paint (hex), tint (paint takes the instance colour), cab(y) -> [z0, z1] or
+// null, roof height, box (a van's cargo body)
+function DM_car(kind) {
+  const M = DM_new('car_' + kind);
+  const paint = kind === 'taxi' ? '#e6b41e' : '#e9eaee';
+  const tint = (kind === 'sedan' || kind === 'suv' || kind === 'van') ? 1 : 0;
+  const CP = BK.CAR_WHITE, GL = BK.GLASS, ST = BK.STEEL, SD = BK.STEEL_DK, BL = BK.BLACK;
+  const body = function (x0, y0, z0, x1, y1, z1, hex) { DM_box(M, x0, y0, z0, x1, y1, z1, hex || paint, CP, hex ? 0 : tint); };
+
+  DM_box(M, -7, 2, -14, 7, 4, 14, '#14151a', SD);                     // chassis
+  body(-8, 4, -16, 8, 8, 16);                                            // lower body
+  body(-7, 8, 7, 7, 9, 15);                                              // bonnet crown
+  body(-7, 8, -15, 7, 9, -10);                                           // boot lid
+  for (const sx of [-8, 7]) { DM_erase(M, sx, 4, 15, sx + 1, 9, 16); DM_erase(M, sx, 4, -16, sx + 1, 9, -15); }   // rounded ends
+  DM_erase(M, -8, 7, 15, 8, 9, 16);
+
+  // the cabin: glass all round, pillars, a painted roof, a raked screen
+  const suv = kind === 'suv', van = kind === 'van';
+  const top = suv ? 16 : (van ? 17 : 15);
+  const back = van ? 5 : (suv ? -15 : -9);
+  for (let y = 8; y < top; y++) {
+    const front = 8 - Math.floor((y - 8) * 0.75), rear = back + (van ? 0 : Math.floor((y - 8) * (suv ? 0.2 : 0.55)));
+    if (van) continue;
+    DM_box(M, -7, y, rear, 7, y + 1, front, '#0d141d', GL);
+    for (const x of [-7, 6]) for (const z of [rear, -1, front - 1]) if (z >= rear && z < front) DM_box(M, x, y, z, x + 1, y + 1, z + 1, paint, CP, tint);
+    if (y >= top - 1) body(-7, y, rear, 7, y + 1, front);
+  }
+  if (van) {
+    for (let y = 8; y < 15; y++) {
+      const front = 14 - Math.floor((y - 8) * 0.7);
+      DM_box(M, -7, y, 5, 7, y + 1, front, '#0d141d', GL);
+      for (const x of [-7, 6]) DM_box(M, x, y, front - 1, x + 1, y + 1, front, paint, CP, tint);
+    }
+    body(-7, 15, 5, 7, 16, 10);
+    body(-8, 8, -16, 8, 18, 5);                                          // the cargo box
+    DM_box(M, -8, 12, -16, 8, 13, 5, '#2b2e36', SD);
+  }
+  if (suv) { for (const x of [-6, 5]) DM_box(M, x, 16, -12, x + 1, 17, 3, '#20222a', SD); DM_box(M, -6, 16, -8, 6, 17, -7, '#20222a', SD); DM_box(M, -6, 16, 0, 6, 17, 1, '#20222a', SD); }
+
+  // door lines and handles
+  for (const x of [-8, 7]) { DM_box(M, x, 5, -1, x + 1, 8, 0, '#3a3d46', SD); DM_box(M, x, 7, 2, x + 1, 8, 4, '#aab0bc', ST); }
+  // mirrors
+  for (const x of [-9, 8]) DM_box(M, x, 8, 7, x + 1, 10, 8, paint, CP, tint);
+
+  // wheels in their wells
+  for (const wz of [-10, 10]) {
+    for (let y = 0; y < 8; y++) for (let z = wz - 5; z <= wz + 5; z++) {
+      const d = Math.hypot(y + 0.5 - 3.5, z + 0.5 - wz);
+      for (const x of [-8, 7]) { if (d <= 4.6) DM_erase(M, x, y, z, x + 1, y + 1, z + 1); }
+      for (const x of [-9, -8, 7, 8]) if (d <= 3.6) DM_box(M, x, y, z, x + 1, y + 1, z + 1, d <= 1.7 ? '#9298a4' : '#0c0d10', d <= 1.7 ? ST : BL);
+    }
+  }
+  // nose: lamps, grille, bumper, plate
+  DM_box(M, -7, 6, 15, -4, 7, 16, '#fff4cc', BK.HEADLIGHT, 7); DM_box(M, 4, 6, 15, 7, 7, 16, '#fff4cc', BK.HEADLIGHT, 7);
+  DM_box(M, -3, 5, 15, 3, 7, 16, '#0a0b0e', SD);
+  DM_box(M, -7, 3, 15, 7, 4, 17, '#70767f', ST);
+  // tail: lamps, bumper, plate, exhaust
+  DM_box(M, -7, 6, -16, -4, 8, -15, '#ff2a1e', BK.TAILLIGHT, 7); DM_box(M, 4, 6, -16, 7, 8, -15, '#ff2a1e', BK.TAILLIGHT, 7);
+  DM_box(M, -7, 3, -17, 7, 4, -15, '#70767f', ST);
+  DM_box(M, -2, 5, -17, 2, 6, -16, '#d8d4c2', BK.WHITE);
+  DM_box(M, 3, 3, -17, 5, 4, -16, '#4a4e57', ST);
+
+  if (kind === 'taxi') {
+    DM_box(M, -4, 15, -3, 4, 17, 0, '#fff2a0', BK.HEADLIGHT);
+    for (let z = -16; z < 16; z++) for (const x of [-9, 8]) DM_box(M, x === -9 ? -8 : 7, 6, z, x === -9 ? -7 : 8, 7, z + 1, (z & 3) < 2 ? '#14151a' : '#e9eaee', BK.BLACK);
+  }
+  if (kind === 'police') {
+    body(-8, 4, -16, 8, 8, -8, '#15171d'); body(-8, 4, 8, 8, 8, 16, '#15171d'); body(-7, 8, 7, 7, 9, 15, '#15171d');
+    for (const x of [-8, 7]) DM_box(M, x, 5, -5, x + 1, 7, 6, '#1d3fa8', CP);
+    DM_box(M, -5, 15, -3, -1, 17, 0, '#ff2420', BK.BEACON_RED, 2);
+    DM_box(M, -1, 15, -3, 1, 16, 0, '#c8ccd6', ST);
+    DM_box(M, 1, 15, -3, 5, 17, 0, '#2858ff', BK.NEON_CYAN, 3);
+    DM_box(M, -7, 6, 15, -4, 7, 16, '#fff4cc', BK.HEADLIGHT, 7); DM_box(M, 4, 6, 15, 7, 7, 16, '#fff4cc', BK.HEADLIGHT, 7);
+    DM_box(M, -7, 6, -16, -4, 8, -15, '#ff2a1e', BK.TAILLIGHT, 7); DM_box(M, 4, 6, -16, 7, 8, -15, '#ff2a1e', BK.TAILLIGHT, 7);
+  }
+  return M;
+}
+
+// ── street lamp: base, tapered post, arm and a luminaire whose lens faces down ──
+function DM_lamp() {
+  const M = DM_new('lamp');
+  const iron = '#242a36';
+  DM_round(M, 0, 0, 0, 2, 3.2, iron, BK.STEEL_DK); DM_round(M, 0, 0, 2, 6, 2.2, iron, BK.STEEL_DK);
+  DM_box(M, -1, 6, -1, 1, 52, 1, iron, BK.LAMP_POLE);
+  DM_box(M, -2, 14, -2, 2, 15, 2, '#3a4252', BK.STEEL); DM_box(M, -2, 46, -2, 2, 47, 2, '#3a4252', BK.STEEL);
+  DM_round(M, 0, 0, 52, 55, function (y) { return y === 52 ? 1.6 : (y === 53 ? 1.2 : 0.6); }, iron, BK.LAMP_POLE);
+  DM_box(M, -1, 50, 1, 0, 51, 14, iron, BK.LAMP_POLE);
+  for (let k = 0; k < 7; k++) DM_box(M, -1, 43 + k, 1 + k, 0, 44 + k, 2 + k, iron, BK.LAMP_POLE);     // brace
+  DM_box(M, -3, 51, 13, 3, 53, 20, iron, BK.STEEL_DK);                // housing
+  DM_box(M, -2, 53, 14, 2, 54, 19, iron, BK.STEEL_DK);
+  DM_box(M, -2, 50, 14, 2, 51, 19, '#ffb060', BK.LAMP_LIGHT);          // lens
+  return M;
+}
+
+// ── sidewalk clutter ──────────────────────────────────────────────────────
+function DM_hydrant() {
+  const M = DM_new('hydrant');
+  DM_round(M, 0, 0, 0, 1, 2.6, '#8a1c16', BK.RED); DM_round(M, 0, 0, 1, 6, 2.0, '#a82018', BK.RED);
+  DM_round(M, 0, 0, 6, 8, function (y) { return y === 6 ? 2.4 : 1.2; }, '#c8a420', BK.HAZ_Y);
+  DM_box(M, -3, 3, -1, -2, 5, 1, '#c8a420', BK.HAZ_Y); DM_box(M, 2, 3, -1, 3, 5, 1, '#c8a420', BK.HAZ_Y); DM_box(M, -1, 3, 2, 1, 5, 3, '#c8a420', BK.HAZ_Y);
+  return M;
+}
+function DM_trashcan() {
+  const M = DM_new('trashcan');
+  DM_round(M, 0, 0, 0, 7, 2.8, '#46564c', BK.STEEL); DM_round(M, 0, 0, 3, 4, 3.2, '#2b342f', BK.STEEL_DK);
+  DM_round(M, 0, 0, 7, 8, 3.3, '#5a6c60', BK.STEEL); DM_round(M, 0, 0, 8, 9, 1.4, '#2b342f', BK.STEEL_DK);
+  return M;
+}
+function DM_bags() {
+  const M = DM_new('bags');
+  const blob = function (cx, cz, r, h, hex) {
+    DM_round(M, cx, cz, 0, h, function (y) { return r * Math.sqrt(Math.max(0.15, 1 - Math.pow((y - h * 0.4) / (h * 0.75), 2))); }, hex, BK.CAR_BLACK);
+    DM_box(M, Math.round(cx) - 1, h, Math.round(cz), Math.round(cx), h + 1, Math.round(cz) + 1, hex, BK.CAR_BLACK);
+  };
+  blob(-1.5, 0, 3.1, 5, '#15171b'); blob(2.2, 1.0, 2.4, 4, '#1b1f26'); blob(1.0, -2.4, 2.0, 3, '#101215');
+  return M;
+}
+// a squat drop box on four short legs, with a hooded slot and a collection plate
+function DM_mailbox() {
+  const M = DM_new('mailbox');
+  for (const x of [-4, 3]) for (const z of [-2, 1]) DM_box(M, x, 0, z, x + 1, 2, z + 1, '#20242c', BK.STEEL_DK);
+  DM_box(M, -4, 2, -2, 4, 8, 2, '#24406e', BK.CAR_BLUE);
+  DM_box(M, -4, 8, -1, 4, 9, 1, '#24406e', BK.CAR_BLUE);
+  DM_box(M, -4, 7, 2, 4, 8, 3, '#2c4e86', BK.CAR_BLUE);                  // the hood over the slot
+  DM_box(M, -3, 6, 1, 3, 7, 2, '#05070b', BK.BLACK);                     // the slot
+  DM_box(M, -2, 3, 2, 2, 5, 3, '#8a7a2c', BK.HAZ_Y);                     // collection times
+  return M;
+}
+
+// Signal head facing +z. Blink groups 4, 5, 6 are red, amber and green; the shader
+// runs the cycle, half a period apart for the two directions.
+function DM_signal() {
+  const M = DM_new('signal');
+  const iron = '#1e232c';
+  DM_round(M, 0, 0, 0, 2, 2.2, iron, BK.STEEL_DK);
+  DM_box(M, -1, 2, -1, 1, 24, 1, iron, BK.LAMP_POLE);
+  DM_box(M, -3, 24, -2, 3, 34, 2, '#14181e', BK.STEEL_DK);
+  DM_box(M, -4, 23, -2, 4, 24, -1, '#c8a420', BK.HAZ_Y); DM_box(M, -4, 34, -2, 4, 35, -1, '#c8a420', BK.HAZ_Y);
+  const lamp = function (y, hex, mat, bl) { DM_box(M, -2, y, 2, 2, y + 2, 3, hex, mat, bl); DM_box(M, -3, y + 2, 2, 3, y + 3, 4, '#14181e', BK.STEEL_DK); };
+  lamp(30, '#ff3020', BK.BEACON_RED, 4); lamp(27, '#ffb020', BK.HEADLIGHT, 5); lamp(24, '#30ff70', BK.NEON_GREEN, 6);
+  return M;
+}
+function DM_manhole() {
+  const M = DM_new('manhole');
+  DM_round(M, 0, 0, 0, 1, 4.2, '#3a3d44', BK.STEEL_DK);
+  DM_round(M, 0, 0, 0, 1, 3.2, '#2c2f36', BK.STEEL);
+  for (const x of [-2, 0, 2]) DM_box(M, x, 0, -3, x + 1, 1, 3, '#43474f', BK.STEEL_DK);
+  return M;
+}
+
+// ── on the facades (the wall plane is z = 0, out is +z) ───────────────────
+function DM_acunit() {
+  const M = DM_new('acunit');
+  DM_box(M, -4, 0, 0, 4, 5, 4, '#b4b8c0', BK.CONCRETE_LT);
+  DM_box(M, -3, 1, 4, 3, 4, 5, '#2a2e36', BK.STEEL_DK);
+  for (const x of [-2, 0, 2]) DM_box(M, x, 1, 5, x + 1, 4, 6, '#8a909c', BK.STEEL);
+  DM_box(M, -4, 5, 0, 4, 6, 5, '#8c9098', BK.STEEL);
+  DM_box(M, -5, -1, 0, -4, 1, 3, '#2a2e36', BK.STEEL_DK); DM_box(M, 4, -1, 0, 5, 1, 3, '#2a2e36', BK.STEEL_DK);
+  return M;
+}
+// one floor of a fire escape: a grating platform, its railing, and the ladder down
+// to the floor below (4 blocks)
+function DM_fireesc() {
+  const M = DM_new('fireesc');
+  const iron = '#3a2a24', dark = '#241a17';
+  for (let x = -12; x < 12; x++) if (((x + 12) % 3) !== 2) DM_box(M, x, 0, 0, x + 1, 1, 9, iron, BK.RUST);
+  DM_box(M, -12, -1, 0, 12, 0, 1, dark, BK.RUST); DM_box(M, -12, -1, 8, 12, 0, 9, dark, BK.RUST);
+  for (const x of [-12, -6, 0, 5, 11]) DM_box(M, x, 1, 8, x + 1, 9, 9, iron, BK.RUST);
+  DM_box(M, -12, 8, 8, 12, 9, 9, iron, BK.RUST); DM_box(M, -12, 5, 8, 12, 6, 9, dark, BK.RUST);
+  for (const x of [-12, 11]) { DM_box(M, x, 8, 0, x + 1, 9, 9, iron, BK.RUST); DM_box(M, x, 1, 4, x + 1, 8, 5, iron, BK.RUST); }
+  for (const x of [5, 10]) DM_box(M, x, -31, 6, x + 1, 9, 7, iron, BK.RUST);                 // ladder rails
+  for (let y = -30; y < 0; y += 3) DM_box(M, 6, y, 6, 10, y + 1, 7, dark, BK.RUST);
+  DM_box(M, -11, -6, 0, -10, 0, 2, dark, BK.RUST); DM_box(M, 9, -6, 0, 10, 0, 2, dark, BK.RUST);
+  return M;
+}
+function DM_pipe() {
+  const M = DM_new('pipe');
+  DM_box(M, -1, 0, 1, 1, 32, 3, '#4a4f58', BK.STEEL_DK);
+  for (const y of [3, 19]) DM_box(M, -2, y, 0, 2, y + 2, 3, '#2c2f36', BK.RUST);
+  return M;
+}
+// a sloped, striped shop awning four blocks wide; y = 0 at the wall
+function DM_awning() {
+  const M = DM_new('awning');
+  for (let x = -16; x < 16; x++) {
+    const stripe = (((x + 16) >> 2) & 1) === 0;
+    const hex = stripe ? '#d8d4cc' : '#b7ad9c', bl = stripe ? 1 : 0;
+    for (let z = 0; z < 11; z++) {
+      const y = -Math.floor(z * 0.45);
+      DM_box(M, x, y, z, x + 1, y + 1, z + 1, hex, BK.BENCH, bl);
+    }
+    DM_box(M, x, -7 + ((x & 3) === 1 || (x & 3) === 2 ? -1 : 0), 10, x + 1, -4, 11, hex, BK.BENCH, bl);
+  }
+  for (const x of [-16, 15]) for (let k = 0; k < 9; k++) DM_box(M, x, -10 + k, k, x + 1, -9 + k, k + 1, '#2c2f36', BK.STEEL_DK);
+  return M;
+}
+// one block of cornice: stepped mouldings and dentils
+function DM_cornice() {
+  const M = DM_new('cornice');
+  const s = '#d4d6dc';
+  DM_box(M, -4, 6, 0, 4, 8, 4, s, BK.CONCRETE_LT, 1);
+  DM_box(M, -4, 4, 0, 4, 6, 3, s, BK.CONCRETE_LT, 1);
+  DM_box(M, -4, 3, 0, 4, 4, 2, s, BK.CONCRETE_LT, 1);
+  for (const x of [-4, 0]) DM_box(M, x, 1, 0, x + 2, 3, 2, s, BK.CONCRETE_LT, 1);
+  DM_box(M, -4, 0, 0, 4, 1, 1, s, BK.CONCRETE_LT, 1);
+  return M;
+}
+// a cable slung across a ten-block street, sagging a block; runs along +z
+function DM_wire() {
+  const M = DM_new('wire');
+  let py = 0;
+  for (let z = 0; z < 80; z++) {
+    const y = -Math.round(Math.sin(Math.PI * z / 79) * 8);
+    DM_box(M, 0, Math.min(y, py), z, 1, Math.max(y, py) + 1, z + 1, '#14161c', BK.LAMP_POLE);
+    py = y;
+  }
+  for (const z of [20, 58]) { const y = -Math.round(Math.sin(Math.PI * z / 79) * 8); DM_box(M, -1, y - 2, z, 2, y, z + 2, '#2a2e36', BK.STEEL_DK); }
+  return M;
+}
+
+// ── on the roofs ──────────────────────────────────────────────────────────
+function DM_roofvent() {
+  const M = DM_new('roofvent');
+  DM_box(M, -4, 0, -4, 4, 1, 4, '#3a3d44', BK.STEEL_DK);
+  DM_round(M, 0, 0, 1, 6, 2.4, '#8b919c', BK.STEEL);
+  DM_round(M, 0, 0, 6, 9, function (y) { return y === 6 ? 3.6 : (y === 7 ? 2.8 : 1.4); }, '#a4a9b4', BK.STEEL);
+  return M;
+}
+function DM_roofac() {
+  const M = DM_new('roofac');
+  DM_box(M, -8, 0, -6, 8, 2, 6, '#2a2e36', BK.STEEL_DK);
+  DM_box(M, -7, 2, -5, 7, 8, 5, '#9aa0ab', BK.STEEL);
+  for (let x = -6; x < 6; x += 2) DM_box(M, x, 3, 5, x + 1, 7, 6, '#3a3f4a', BK.STEEL_DK);
+  DM_round(M, -3, 0, 8, 9, 3.2, '#2a2e36', BK.STEEL_DK); DM_round(M, 3.5, 0, 8, 9, 2.6, '#2a2e36', BK.STEEL_DK);
+  return M;
+}
+function DM_dish() {
+  const M = DM_new('dish');
+  DM_box(M, -1, 0, -1, 1, 8, 1, '#4a4f58', BK.STEEL_DK);
+  for (let x = -6; x <= 6; x++) for (let y = -6; y <= 6; y++) {
+    const d = Math.hypot(x, y);
+    if (d > 6.2) continue;
+    const z = Math.floor(d * d / 14) + 1;
+    DM_box(M, x, 10 + y, z - Math.floor(y * 0.35), x + 1, 11 + y, z + 1 - Math.floor(y * 0.35), '#c2c6d0', BK.STEEL);
+  }
+  DM_box(M, -1, 9, 2, 0, 10, 7, '#4a4f58', BK.STEEL_DK);
+  return M;
+}
+function DM_roofpipes() {
+  const M = DM_new('roofpipes');
+  DM_box(M, -10, 1, -2, 10, 3, 0, '#6a707c', BK.STEEL);
+  DM_box(M, -10, 1, 2, 6, 3, 4, '#7a4a30', BK.RUST);
+  for (const x of [-9, -1, 7]) DM_box(M, x, 0, -3, x + 2, 1, 5, '#2a2e36', BK.STEEL_DK);
+  DM_box(M, 8, 3, -2, 10, 8, 0, '#6a707c', BK.STEEL); DM_box(M, -10, 3, 2, -8, 6, 4, '#7a4a30', BK.RUST);
+  return M;
+}
+
+// ── a police helicopter, nose +z, and its rotor ───────────────────────────
+function DM_heli() {
+  const M = DM_new('heli');
+  const hull = '#1b2a4c', trim = '#e8e8ee';
+  for (let z = -10; z < 18; z++) {
+    const t = (z - 4) / 14, rx = Math.max(2, 7 * Math.sqrt(Math.max(0, 1 - t * t * 0.9))), ry = Math.max(2, 6 * Math.sqrt(Math.max(0, 1 - t * t * 0.9)));
+    for (let x = -8; x < 8; x++) for (let y = -6; y < 8; y++) {
+      const u = (x + 0.5) / rx, v = (y + 0.5) / ry;
+      if (u * u + v * v > 1) continue;
+      const glass = z > 8 && y > -2;
+      DM_box(M, x, y, z, x + 1, y + 1, z + 1, glass ? '#0f1a28' : (y === 0 ? trim : hull), glass ? BK.GLASS : BK.CAR_BLUE);
+    }
+  }
+  DM_box(M, -1, 0, -32, 1, 3, -10, hull, BK.CAR_BLUE);
+  DM_box(M, -1, 3, -34, 1, 10, -30, hull, BK.CAR_BLUE); DM_box(M, 1, 2, -33, 2, 8, -32, '#2a2e36', BK.STEEL_DK); DM_box(M, -7, 1, -28, 7, 2, -25, hull, BK.CAR_BLUE);
+  DM_box(M, -1, 7, -2, 1, 9, 2, '#2a2e36', BK.STEEL_DK);
+  for (const x of [-7, 6]) { DM_box(M, x, -10, -8, x + 1, -9, 14, '#2a2e36', BK.STEEL_DK); DM_box(M, x, -9, -4, x + 1, -4, -3, '#2a2e36', BK.STEEL_DK); DM_box(M, x, -9, 8, x + 1, -4, 9, '#2a2e36', BK.STEEL_DK); }
+  DM_box(M, -2, -7, 12, 2, -5, 16, '#fff6d8', BK.HEADLIGHT);
+  DM_box(M, -8, 1, 2, -7, 2, 4, '#ff2420', BK.BEACON_RED, 2); DM_box(M, 7, 1, 2, 8, 2, 4, '#30ff70', BK.NEON_GREEN, 3);
+  DM_box(M, -1, 10, -33, 1, 12, -31, '#ffffff', BK.HEADLIGHT, 2);
+  return M;
+}
+function DM_rotor() {
+  const M = DM_new('rotor');
+  DM_box(M, -28, 0, -1, 28, 1, 1, '#1a1c22', BK.STEEL_DK);
+  DM_box(M, -1, 0, -28, 1, 1, 28, '#1a1c22', BK.STEEL_DK);
+  DM_box(M, -2, -1, -2, 2, 2, 2, '#2a2e36', BK.STEEL_DK);
+  return M;
+}
+
+// The models in the order of the DT ids.
+function DM_all() {
+  return [DM_car('sedan'), DM_car('taxi'), DM_car('police'), DM_car('suv'), DM_car('van'), DM_lamp(), DM_hydrant(), DM_trashcan(), DM_bags(), DM_mailbox(),
+    DM_signal(), DM_manhole(), DM_acunit(), DM_fireesc(), DM_pipe(), DM_awning(), DM_cornice(), DM_wire(), DM_roofvent(), DM_roofac(), DM_dish(), DM_roofpipes(),
+    DM_heli(), DM_rotor()];
+}
+
+
+// ═══ DETDRAW ═══
+// ═══════════════════════════════════════════════════════════════════════
+//  DETAIL DRAW — the GPU side of the detail instances.
+//
+//  One mesh per type, one instanced draw per type. Each frame the instances of
+//  the chunks in view are copied, run by run, into the type's instance buffer
+//  (the worker already sorted them by type); moving things — traffic, the
+//  helicopter — are appended by whoever owns them.
+// ═══════════════════════════════════════════════════════════════════════
+
+var SH_DET_VS = SH_HEAD + `
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec4 aCol;          // rgb, emission / 4
+layout(location = 2) in vec4 aNrm;          // face, corner occlusion, material, blink group (unnormalised)
+layout(location = 3) in vec4 iPos;          // x, y, z, yaw
+layout(location = 4) in vec4 iTint;         // rgb, flags (0..255)
+layout(location = 5) in vec4 iLight;        // lamp rgb, sky
+layout(location = 6) in vec4 iExtra;        // moon visibility, phase (0..255)
+uniform mat4 uVP;
+uniform float uTime;
+out vec4 vCol;
+out vec3 vN;
+out vec4 vLight;
+out float vMoon;
+flat out vec2 vMat;                         // material id, moving
+void main() {
+  float c = cos(iPos.w), s = sin(iPos.w);
+  vec3 p = vec3(c * aPos.x + s * aPos.z, aPos.y, c * aPos.z - s * aPos.x) + iPos.xyz;
+  int f = int(aNrm.x + 0.5);
+  vec3 n = f == 0 ? vec3(1.,0.,0.) : f == 1 ? vec3(-1.,0.,0.) : f == 2 ? vec3(0.,1.,0.) : f == 3 ? vec3(0.,-1.,0.) : f == 4 ? vec3(0.,0.,1.) : vec3(0.,0.,-1.);
+  vN = vec3(c * n.x + s * n.z, n.y, c * n.z - s * n.x);
+  int bl = int(aNrm.w + 0.5);
+  vec3 col = aCol.rgb;
+  float emit = aCol.a, ph = iExtra.y / 255.0;
+  if (bl == 1) col *= iTint.rgb / 255.0;
+  else if (bl == 2) emit *= step(fract(uTime * 1.5 + ph), 0.5) + 0.04;
+  else if (bl == 3) emit *= step(0.5, fract(uTime * 1.5 + ph)) + 0.04;
+  else if (bl == 7) emit *= mod(iTint.w, 2.0) > 0.5 ? 1.0 : 0.02;           // a parked car's lamps are off
+  else if (bl >= 4) {                       // a signal head: green, amber, red, half a cycle apart by direction
+    float k = fract(uTime / 14.0 + (iExtra.y > 0.5 ? 0.5 : 0.0));
+    float on = bl == 6 ? step(k, 0.42) : (bl == 5 ? step(0.42, k) * step(k, 0.50) : step(0.50, k));
+    emit *= on; col *= 0.22 + 0.78 * on;
+  }
+  vCol = vec4(col * (0.55 + 0.45 * aNrm.y / 3.0), emit);
+  vLight = iLight;
+  vMoon = iExtra.x / 255.0;
+  vMat = vec2(aNrm.z, mod(iTint.w, 2.0));
+  gl_Position = uVP * vec4(p, 1.0);
+}`;
+
+var SH_DET_FS = SH_HEAD + `
+in vec4 vCol;
+in vec3 vN;
+in vec4 vLight;
+in float vMoon;
+flat in vec2 vMat;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+  o0 = vCol;
+  o1 = vec4(normalize(vN) * 0.5 + 0.5, vMat.x / 255.0);
+  o2 = vLight;
+  o3 = vec4(vMoon, 0.0, 1.0, vMat.y > 0.5 ? 1.0 : 0.25);        // 1: moves (no motion blur), 0.25: fine detail
+}`;
+
+var SH_DETSH_VS = SH_HEAD + `
+layout(location = 0) in vec3 aPos;
+layout(location = 3) in vec4 iPos;
+uniform mat4 uVP;
+out vec2 vXZ;
+void main() {
+  float c = cos(iPos.w), s = sin(iPos.w);
+  vec3 p = vec3(c * aPos.x + s * aPos.z, aPos.y, c * aPos.z - s * aPos.x) + iPos.xyz;
+  vXZ = p.xz;
+  gl_Position = uVP * vec4(p, 1.0);
+}`;
+
+class VxDetail {
+  constructor(gl) {
+    this.gl = gl;
+    this.prog = GL_prog(gl, SH_DET_VS, SH_DET_FS, 'detail');
+    this.shProg = GL_prog(gl, SH_DETSH_VS, SH_shadowFS(false), 'detailShadow');
+    const models = DM_all();
+    this.types = models.map(M => this.makeType(M));
+    this.moving = [];                 // {t, x, y, z, yaw, tint, lamp: [r,g,b], sky, moon, ph} refreshed by the game
+    this.tris = 0; this.count = 0;
+  }
+
+  makeType(M) {
+    const gl = this.gl, m = M.parts[0].mesh(DM_VS);
+    const t = { n: m.n, cap: 0, data: null, f32: null, len: 0 };
+    t.vao = gl.createVertexArray();
+    gl.bindVertexArray(t.vao);
+    const vbo = gl.createBuffer(), ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, m.vbuf, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 20, 12);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, false, 20, 16);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.ibuf, gl.STATIC_DRAW);
+    t.inst = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, t.inst);
+    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 28, 0);
+    gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 4, gl.UNSIGNED_BYTE, false, 28, 16);
+    gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, true, 28, 20);
+    gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.UNSIGNED_BYTE, false, 28, 24);
+    for (let a = 3; a <= 6; a++) gl.vertexAttribDivisor(a, 1);
+    gl.bindVertexArray(null);
+    return t;
+  }
+
+  grow(t, need) {
+    let cap = t.cap || 64;
+    while (cap < need) cap *= 2;
+    const data = new Uint8Array(cap * DT_BYTES);
+    if (t.data) data.set(t.data.subarray(0, t.len * DT_BYTES));
+    t.data = data; t.f32 = new Float32Array(data.buffer); t.cap = cap;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, t.inst);
+    gl.bufferData(gl.ARRAY_BUFFER, cap * DT_BYTES, gl.DYNAMIC_DRAW);
+  }
+
+  // Copy the instances of the chunks that pass `planes` (null: all) within `near`
+  // blocks (the essential things — cars and lamp posts, which replace voxels —
+  // reach `far`), then the moving ones, and upload.
+  gather(world, cam, planes, near, far, moving) {
+    const gl = this.gl, T = this.types;
+    for (const t of T) t.len = 0;
+    for (const c of world.chunks.values()) {
+      const d = c.detail;
+      if (!d || !d.n) continue;
+      const x0 = c.cx * 16, z0 = c.cz * 16;
+      const dx = x0 + 8 - cam.x, dz = z0 + 8 - cam.z, dist = Math.hypot(dx, dz);
+      if (dist > far + 12) continue;
+      if (planes && !M4_boxVisible(planes, x0 - 5, 0, z0 - 5, x0 + 21, c.maxY + 6, z0 + 21)) continue;
+      for (let k = 0; k < d.table.length; k += 3) {
+        const type = d.table[k], first = d.table[k + 1], n = d.table[k + 2];
+        if (type > DT.LAMP && dist > near + 12) continue;
+        const t = T[type];
+        if (t.len + n > t.cap) this.grow(t, t.len + n);
+        t.data.set(d.data.subarray(first * DT_BYTES, (first + n) * DT_BYTES), t.len * DT_BYTES);
+        t.len += n;
+      }
+    }
+    if (moving) for (let i = 0; i < this.moving.length; i++) this.push(this.moving[i]);
+    let count = 0, tris = 0;
+    for (const t of T) {
+      if (!t.len) continue;
+      gl.bindBuffer(gl.ARRAY_BUFFER, t.inst);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, t.data, 0, t.len * DT_BYTES);
+      count += t.len; tris += t.len * t.n / 3;
+    }
+    this.count = count; this.tris = tris;
+  }
+
+  push(e) {
+    const t = this.types[e.t];
+    if (t.len + 1 > t.cap) this.grow(t, t.len + 1);
+    const i = t.len++, o = i * DT_BYTES, f = t.f32, d = t.data;
+    f[i * 7] = e.x; f[i * 7 + 1] = e.y; f[i * 7 + 2] = e.z; f[i * 7 + 3] = e.yaw;
+    d[o + 16] = e.tint[0]; d[o + 17] = e.tint[1]; d[o + 18] = e.tint[2]; d[o + 19] = 1;       // moves
+    d[o + 20] = Math.min(255, e.lamp[0] * 127.5); d[o + 21] = Math.min(255, e.lamp[1] * 127.5); d[o + 22] = Math.min(255, e.lamp[2] * 127.5);
+    d[o + 23] = Math.min(255, e.sky * 255);
+    d[o + 24] = Math.min(255, e.moon * 255); d[o + 25] = e.ph || 0;
+  }
+
+  // Draw what gather() collected with program `p` (already in use).
+  draw() {
+    const gl = this.gl;
+    for (const t of this.types) {
+      if (!t.len) continue;
+      gl.bindVertexArray(t.vao);
+      gl.drawElementsInstanced(gl.TRIANGLES, t.n, gl.UNSIGNED_SHORT, 0, t.len);
+    }
+    gl.bindVertexArray(null);
+  }
+}
+
+
 // ═══ RENDER ═══
 // ═══════════════════════════════════════════════════════════════════════
 //  RENDER — the camera, the frame, and everything between the voxels and the screen.
@@ -6847,6 +7843,7 @@ class VxRenderer {
     const X = [L[2] / xl, 0, -L[0] / xl];
     this.shBasis = { z: L, x: X, y: [L[1] * X[2] - L[2] * X[1], L[2] * X[0] - L[0] * X[2], L[0] * X[1] - L[1] * X[0]] };
     this.shView = M4_new(); this.shProj = M4_new();
+    this.detail = new VxDetail(gl);
     this.variants = {};          // programs compiled per quality setting, on first use
     this.emptyVao = gl.createVertexArray();
 
@@ -6928,7 +7925,7 @@ class VxRenderer {
     this.rain = true;
     this.beam = { on: true, p0: [0, 0, 0], p1: [0, 0, 0] };
     this.P = VxRenderer.defaults();
-    this.Q = { taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
+    this.Q = { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 };
     this.stats = { lights: 0, vol: 0, shadowDraws: 0 };
     this.lastCam = null;
     // GPU time per frame, where the browser will tell us (it is what the quality
@@ -7286,6 +8283,13 @@ class VxRenderer {
     gl.useProgram(p.id);
     gl.uniformMatrix4fv(p.u('uVP'), false, cs.vp);
     world.draw(p, sh.planes, cam.x, cam.z, 'o', this.nearDist, true);
+    if (this.detail) {
+      this.detail.gather(world, cam, sh.planes, Math.min(this.Q.props | 0, R + 20), Math.min(this.nearDist, R + 20), false);
+      p = this.detail.shProg;
+      gl.useProgram(p.id);
+      gl.uniformMatrix4fv(p.u('uVP'), false, cs.vp);
+      this.detail.draw();
+    }
     if (far) {
       p = this.prog.shadowFar;
       gl.useProgram(p.id);
@@ -7368,6 +8372,14 @@ class VxRenderer {
     gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
     world.draw(p, cam.planes, cam.x, cam.z, 'o', this.nearDist);
     world.draw(p, cam.planes, cam.x, cam.z, 'w', this.nearDist);
+    if (this.detail) {
+      this.detail.gather(world, cam, cam.planes, Q.props | 0, this.nearDist, true);
+      p = this.detail.prog;
+      gl.useProgram(p.id);
+      gl.uniformMatrix4fv(p.u('uVP'), false, cam.vp);
+      gl.uniform1f(p.u('uTime'), this.time);
+      this.detail.draw();
+    }
     if (extra) extra(this, cam);
 
     // ── light ──
@@ -7826,10 +8838,12 @@ class VxPartData {
     this.oy = 0;             // a head is authored relative to the neck: added to every y given to at/box/erase
   }
   key(x, y, z) { return (x + 128) + (y + 128) * 256 + (z + 128) * 65536; }
-  at(x, y, z, hex, emit) {
+  // `mat` is a block id whose material the voxel takes (0: the entity default) and
+  // `bl` a blink group (1: takes the instance's tint; 2.. blinking lights)
+  at(x, y, z, hex, emit, mat, bl) {
     const c = MD_hex(hex);
     y += this.oy;
-    this.v.set(this.key(x, y, z), { r: c[0], g: c[1], b: c[2], e: emit || 0, x: x, y: y, z: z });
+    this.v.set(this.key(x, y, z), { r: c[0], g: c[1], b: c[2], e: emit || 0, x: x, y: y, z: z, m: mat || 0, bl: bl || 0 });
     return this;
   }
   // half-open box [x0,x1) x [y0,y1) x [z0,z1)
@@ -7869,7 +8883,7 @@ class VxPartData {
           const px = c.x + F.b[0] + F.u[0] * a + F.v[0] * b - this.jx;
           const py = c.y + F.b[1] + F.u[1] * a + F.v[1] * b - this.jy;
           const pz = c.z + F.b[2] + F.u[2] * a + F.v[2] * b - this.jz;
-          verts.push(px * vs, py * vs, pz * vs, (cr | (cg << 8) | (cb << 16) | (em << 24)) >>> 0, (f | (ao[q] << 8)) >>> 0);
+          verts.push(px * vs, py * vs, pz * vs, (cr | (cg << 8) | (cb << 16) | (em << 24)) >>> 0, (f | (ao[q] << 8) | (c.m << 16) | (c.bl << 24)) >>> 0);
         }
         // flip the diagonal so AO interpolates along the darker pair
         if (ao[0] + ao[2] < ao[1] + ao[3]) idx.push(base + 1, base + 2, base + 3, base + 1, base + 3, base);
@@ -11756,11 +12770,11 @@ var VX_STEP = 1 / 120;
 // there is room. The player can also pin a rung from the pause screen; ULTRA is
 // only ever chosen by hand. Nothing here changes how the game plays.
 var VX_Q = [
-  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
-  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
-  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
-  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
+  { name: 'MÍNIMA', scale: 0.55, radius: 5, rain: 1100, g: { props: 0, taa: 0, ssr: 0, vol: 0, lights: 4, detail: 0, caps: 0, splash: 0, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'BAJA', scale: 0.70, radius: 6, rain: 2200, g: { props: 44, taa: 0, ssr: 0, vol: 2, lights: 8, detail: 1, caps: 1, splash: 300, streak: 0, shadow: 0, shRes: 0, ssao: 0, shaft: 0, mblur: 0 } },
+  { name: 'MEDIA', scale: 0.85, radius: 7, rain: 3600, g: { props: 80, taa: 1, ssr: 14, vol: 3, lights: 8, detail: 1, caps: 1, splash: 600, streak: 1, shadow: 1, shRes: 1024, ssao: 4, shaft: 0, mblur: 6 } },
+  { name: 'ALTA', scale: 1.00, radius: 8, rain: 5600, g: { props: 120, taa: 1, ssr: 28, vol: 4, lights: 12, detail: 1, caps: 1, splash: 900, streak: 1, shadow: 2, shRes: 2048, ssao: 8, shaft: 10, mblur: 8 } },
+  { name: 'ULTRA', scale: 1.00, radius: 8, rain: 8000, dpr: 2.0, g: { props: 150, taa: 1, ssr: 44, vol: 6, lights: 12, detail: 1, caps: 1, splash: 1500, streak: 1, shadow: 3, shRes: 2048, ssao: 12, shaft: 16, mblur: 12 } },
 ];
 var VX_GFX_KEY = 'gotham-voxel-gfx';
 function VX_setQuality(q) {

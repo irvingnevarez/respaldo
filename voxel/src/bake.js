@@ -251,7 +251,7 @@ function* BX_bake(cx, cz, env) {
       const rb = (((x + 16) * 48) + (z + 16)) * H;
       for (let y = 1; y <= maxY; y++) {
         const b = vox[base + y];
-        if (b === 0) continue;
+        if (b === 0 || b === BK.PROXY) continue;
         const isWater = (BK_FLAGS[b] & BK_FL_TRANS) !== 0;
         for (let f = 0; f < 6; f++) {
           const F = BX_FACE[f], n = F.n;
@@ -362,10 +362,35 @@ function* BX_bake(cx, cz, env) {
     const rb = (((x + 16) * 48) + (z + 16)) * H;
     let y = Math.min(H - 2, gen.maxY);
     for (; y > 0; y--) {
-      if (!reg[rb + y]) continue;
+      if (!reg[rb + y] || reg[rb + y] === BK.PROXY) continue;
       if ((reg[rb + y - R1] || reg[rb + y + R1]) && (reg[rb + y - R2] || reg[rb + y + R2])) break;
     }
     rain[z * 16 + x] = y + 1;
   }
-  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain };
+  // the light at a point in the open, for the detail models: sky, moon and lamps
+  function light(px, py, pz, nx, ny, nz) {
+    const cx3 = NZ_clamp(Math.floor(px), -1, 16), cz3 = NZ_clamp(Math.floor(pz), -1, 16);
+    const i = cell(cx3, NZ_clamp(Math.floor(py), 1, H - 2), cz3);
+    let lr = 0, lg = 0, lb = 0;
+    const bi = (Math.floor(px) + 24) >> 3, bj = (Math.floor(pz) + 24) >> 3;
+    for (let ii = bi - 2; ii <= bi + 2; ii++) for (let jj = bj - 2; jj <= bj + 2; jj++) {
+      if (ii < 0 || ii > 7 || jj < 0 || jj > 7) continue;
+      const bk = buckets[ii * 8 + jj];
+      for (let q = 0; q < bk.length; q++) {
+        const e = bk[q];
+        const dx = e[0] - px, dy = e[1] - py, dz = e[2] - pz, d2 = dx * dx + dy * dy + dz * dz, R = e[7];
+        if (d2 >= R * R) continue;
+        const d = Math.sqrt(d2) + 1e-4;
+        // a model shows many faces, so light it from the side as well as from the front
+        const nd = 0.55 + 0.45 * Math.max(0, (nx * dx + ny * dy + nz * dz) / d);
+        const fall = 1 - d / R, str = e[6] * fall * fall * nd;
+        if (str < 0.015) continue;
+        if (BX_blocked(reg, px + 16, py, pz + 16, e[0] + 16, e[1], e[2] + 16)) continue;
+        lr += e[3] * str; lg += e[4] * str; lb += e[5] * str;
+      }
+    }
+    return [cAmb[i], cMoon[i], lr, lg, lb];
+  }
+  const detail = DT_place(cx, cz, { vox: vox, light: light });
+  return { opaque: pack(op), water: pack(wa), emitters: own, maxY: gen.maxY, rain: rain, detail: detail };
 }
